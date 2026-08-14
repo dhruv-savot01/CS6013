@@ -1,0 +1,6 @@
+.venv/
+logs/
+evaluation/results/
+__pycache__/
+*.pyc
+*.pt
