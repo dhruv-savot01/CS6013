@@ -82,9 +82,144 @@ interesting at all. Use this as the reference row for everything below.
 
 ---
 
+### Bug found 2026-08-18: tied `lm_head` stored twice
+
+Qwen3-4B sets `tie_word_embeddings=True`. `lm_head.weight` and
+`model.embed_tokens.weight` are **the same tensor object**
+(`_tied_weights_keys = {'lm_head.weight': 'model.embed_tokens.weight'}`), yet
+*both keys appear in `state_dict()`*. Any submission that walks the state_dict
+and treats `nn.Linear` weights as quantizable therefore:
+
+1. **Duplicates 389M params in the payload** — `lm_head.weight` is quantized
+   *and* `embed_tokens.weight` is passed through in bf16, two copies of one
+   tensor.
+2. **Makes restore order-dependent** — `load_state_dict` writes both keys into
+   the same storage, so whichever is applied last silently wins.
+
+This confirms the INT8 baseline's odd accounting: it reported
+`params=4,412,682,112` for a model with only ~4.022B distinct params, and the
+389M excess is exactly the duplicated embedding.
+
+**Consequences for method 1 (INT8 RTN):**
+
+- Its real compression is **2.00×**, not the reported 1.84× — dropping the
+  redundant int8 copy of `lm_head` saves ~371 MiB (4.4756 GiB → ~4.11 GiB).
+- State_dict order puts `model.embed_tokens.weight` before `lm_head.weight`, so
+  the int8-dequantized values landed last and **the embedding was actually
+  quantized** in the evaluated model, contrary to that method's log message.
+  The 0.8756 result therefore already includes an int8 embedding — useful
+  evidence that quantizing the embedding is free at 8 bits.
+
+`int8_rtn_submission/code.py` is left unmodified (frozen per the submission
+rules); the fix is in both INT4 submissions, which skip tied aliases at
+compress time and call `tie_weights()` after `load_state_dict`.
+
+### 2. Randomized Hadamard incoherence processing — `rht_int4_submission/`
+
+**Method.** QuIP#-style two-sided randomized Hadamard transform before
+quantization: `W' = H_out (D_u W D_v) H_in`, with `D` random ±1 diagonals and
+`H` normalized Sylvester Hadamard matrices applied by the fast Walsh–Hadamard
+butterfly. Quantize `W'` group-wise to INT4 (g=128, symmetric, packed two
+nibbles per byte), then undo the rotation at restore.
+
+Storage cost of the rotation is **4 bytes** — the PRNG seed. `H` is never
+materialized and `D` is regenerated from the seed. Since Track 1 restores to
+dense bf16, the rotation is applied and undone entirely at compression time
+and never touches inference, unlike the QuIP/QuaRot inference path.
+
+Qwen3-4B's dimensions (2560, 4096, 9728, 1024) are not powers of two, so the
+rotation is block-diagonal with 128-wide blocks; 128 divides all of them.
+
+Source: Tseng et al., *QuIP#* (arXiv:2402.04396) §3; Chee et al., *QuIP*
+(arXiv:2307.13304) §3.
+
+**Verification.** FWHT is orthogonal and involutory to 6e-7; the two-sided
+rotate/un-rotate roundtrip is exact to 8e-7; nibble packing gives a true 4
+bits/weight and is idempotent.
+
+**Result on synthetic weights — works.** With 40× outlier channels planted
+into a Gaussian matrix, max/RMS per 128-group drops 9.55 → 1.88 and INT4
+relative reconstruction error drops 0.184 → 0.069 (**2.7×** better).
+
+**Result on real Qwen3-4B weights — essentially no effect.**
+
+| tensor | max/RMS before → after | relerr no-rot | relerr rot | gain |
+| --- | --- | ---: | ---: | ---: |
+| `layers.10.self_attn.q_proj` | 2.91 → 2.83 | 0.12130 | 0.11725 | 1.03× |
+| `layers.10.mlp.down_proj` | 2.99 → 2.83 | 0.12360 | 0.11720 | 1.05× |
+| `layers.10.mlp.gate_proj` | 2.86 → 2.83 | 0.11871 | 0.11723 | 1.01× |
+| `layers.35.self_attn.o_proj` | 2.87 → 2.83 | 0.11912 | 0.11720 | 1.02× |
+
+**Why.** Qwen3-4B's weight matrices are *already* near-incoherent — max/RMS is
+~2.9 before rotation, and 2.83 is roughly the `sqrt(2 log 128) ≈ 3.1` floor a
+random rotation can deliver. There is nothing for the rotation to fix. This is
+consistent with the literature rather than contrary to it: LLM outliers live in
+**activations**, not weights (Dettmers et al., *LLM.int8()*). QuIP's rotation
+earns its keep by making the Hessian `E[xxᵀ]` incoherent, which only matters
+once rounding is Hessian-aware. Group size 128 also already absorbs local
+outliers, whereas QuIP# operates at 2 bits with far coarser scale sharing.
+
+**Verdict.** Rotation alone is not the win for this model at 4 bits. Kept as an
+ablation arm and as the prerequisite for method 3, where it should actually
+matter.
+
+### 3. RHT + GPTQ/LDLQ adaptive rounding — `rht_gptq_int4_submission/`
+
+**Method.** Hessian-aware rounding minimizing `tr((Ŵ-W) H (Ŵ-W)ᵀ)` with
+`H = E[xxᵀ]` from calibration activations. Quantizes column by column and
+pushes each rounding error forward into the not-yet-quantized columns via the
+Cholesky factor of `H⁻¹`, so later columns compensate for earlier ones.
+Processed block by block, writing quantized weights back so each block sees the
+activations the compressed model will actually produce.
+
+The rotation moves the Hessian with it: `W' = U W R` implies the rotated layer
+sees `x' = Rᵀx`, so `H' = Rᵀ H R` — the same butterfly on both axes of `H`. The
+output rotation `U` does not enter, since the objective is separable across
+output rows given `H`.
+
+Source: Frantar et al., *GPTQ* (arXiv:2210.17323); Chee et al., *QuIP*
+(arXiv:2307.13304) §2 for LDLQ optimality.
+
+**Calibration.** GSM8K **train** (7473 examples, cached), 128 × 2048 tokens.
+Math-domain to match the target benchmark, and disjoint from MMLU-Pro so there
+is no test-set contamination.
+
+**Result.** _(pending — ablation job below)_
+
+### Ablation: 2×2 over rotation × rounding
+
+`sbatch scripts/run_int4_ablation.sbatch [LIMIT] [BATCH_SIZE]` (default 200 / 8)
+
+|  | no rotation | + RHT |
+| --- | --- | --- |
+| **RTN** | `int4_rtn_norot` | `int4_rtn_rht` |
+| **GPTQ** | `int4_gptq_norot` | `int4_gptq_rht` |
+
+Reading the square: the RTN row isolates rotation, the GPTQ column isolates
+adaptive rounding, the diagonal says whether they compose or overlap. Given the
+weight-incoherence result above, the prediction is that the RTN row shows ~no
+difference and the rotation only pays inside the GPTQ column, via the Hessian.
+Arms are ordered so the control and full-stage-B arms finish first, and the job
+is resumable (skips any arm whose result JSON already exists).
+
+| Arm | MMLU-Pro math acc | parse | size |
+| --- | ---: | ---: | ---: |
+| bf16 | | | 8.22 GiB |
+| int4_rtn_norot | | | |
+| int4_rtn_rht | | | |
+| int4_gptq_norot | | | |
+| int4_gptq_rht | | | |
+
+---
+
 ## Ideas not yet tried
 
-- Quantize the tied `embed_tokens`/`lm_head` (biggest remaining bf16 block).
+- **Quantize the tied `embed_tokens`/`lm_head`.** This got more urgent at 4
+  bits. The 389M-param embedding stays bf16 = 0.73 GiB, while the 4.02B
+  quantized params take 1.93 GiB at 4.125 bits — so the embedding is now **27%
+  of the compressed checkpoint** (it was 16% at INT8). Quantizing it too takes
+  the ratio from ~3.1× to ~3.9× for a few lines of code. Risk: it is tied to
+  `lm_head`, so its error hits the output logits directly.
 - Group-wise scales (g=128) instead of per-row — the usual next step down in
   bit-width before accuracy falls off.
 - INT4 RTN, then GPTQ/AWQ at INT4 (`gptq_submission/` already has the int8 GPTQ

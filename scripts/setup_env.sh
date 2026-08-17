@@ -24,7 +24,14 @@ from huggingface_hub import snapshot_download
 from datasets import load_dataset
 
 snapshot_download("Qwen/Qwen3-4B-Instruct-2507")
+
+# Eval benchmark: MMLU-Pro, `math` category.
 load_dataset("TIGER-Lab/MMLU-Pro", split="test")
+
+# GPTQ calibration corpus. GSM8K train is math-domain (matching the target
+# benchmark) and disjoint from MMLU-Pro, so calibrating on it does not leak
+# the test set.
+load_dataset("openai/gsm8k", "main", split="train")
 print("cache warm")
 PYEOF
 
