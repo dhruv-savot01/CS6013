@@ -65,25 +65,39 @@ def main() -> None:
     }
 
     # Size accounting, using the same counter the course harness uses.
-    if args.compressed and Path(args.compressed).exists():
+    # Wrapped: an arm costs hours, and a size-accounting failure must never
+    # be the reason its accuracy result is lost.
+    try:
+        _record_size(rec, args.compressed)
+    except Exception as exc:  # noqa: BLE001
+        rec["size_error"] = repr(exc)
+        print(f"[record] WARNING: size accounting failed: {exc!r}")
+
+    RUNS.parent.mkdir(parents=True, exist_ok=True)
+    with RUNS.open("a") as f:
+        f.write(json.dumps(rec) + "\n")
+    print(f"[record] {args.tag}: acc={rec['accuracy']:.4f} -> {RUNS}")
+
+
+def _record_size(rec: dict, compressed: str) -> None:
+    if compressed and Path(compressed).exists():
         import sys
 
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "evaluation"))
         import torch
         from eval_submission import count_total_size
 
-        obj = torch.load(args.compressed, map_location="meta", weights_only=False)
+        obj = torch.load(compressed, map_location="cpu", weights_only=False)
         sd = obj.get("state_dict", obj) if isinstance(obj, dict) else obj
-        n_params, n_bytes = count_total_size(sd)
-        rec["compressed_params"] = n_params
+        # count_total_size returns a dict, not a tuple.
+        stats = count_total_size(sd)
+        n_bytes = int(stats["total_bytes"])
+        rec["compressed_params"] = int(stats["num_parameters"])
+        rec["compressed_tensors"] = int(stats["num_tensors"])
         rec["compressed_bytes"] = n_bytes
-        rec["on_disk_bytes"] = Path(args.compressed).stat().st_size
+        rec["on_disk_bytes"] = Path(compressed).stat().st_size
         rec["ratio_vs_bf16"] = round(BF16_BYTES / n_bytes, 4) if n_bytes else None
-
-    RUNS.parent.mkdir(parents=True, exist_ok=True)
-    with RUNS.open("a") as f:
-        f.write(json.dumps(rec) + "\n")
-    print(f"[record] {args.tag}: acc={rec['accuracy']:.4f} -> {RUNS}")
+        del obj, sd
 
 
 if __name__ == "__main__":
