@@ -4,7 +4,17 @@ Running record of compression methods tried, and whether they worked. Source
 material for the checkpoint reports (which must be written without AI
 assistance — this file is notes/data only).
 
-Base model: `Qwen/Qwen3-4B-Instruct-2507` (8.22 GiB bf16, 4.41B params).
+Base model: `Qwen/Qwen3-4B-Instruct-2507`.
+
+**Reference size (measured 2026-08-18):** 4,022,468,096 distinct params ×2 bytes
+= **8,044,936,192 B = 7.4924 GiB**, which matches the on-disk safetensors
+(8,044,982,000 B) to within header overhead. Every compression ratio in this
+file is against that number.
+
+> Do **not** use the 8.22 GiB figure a naive walk of `state_dict()` produces.
+> It counts the tied `lm_head.weight` twice (see the bug note below) and
+> inflates every ratio by ~9.7%. Ratios recorded before 2026-08-18 used it and
+> have been corrected here.
 
 ## Environment
 
@@ -51,7 +61,8 @@ Standard RTN baseline as described in Dettmers et al., *LLM.int8()*
 remaining 8.8% is almost entirely `embed_tokens` (389M params, tied to
 `lm_head`), left in bf16.
 
-**Checkpoint size.** 8.22 GiB → 4.48 GiB (**1.84×**). Harness accounting:
+**Checkpoint size.** 7.4924 GiB → 4.4756 GiB (**1.67×**). *(Previously
+recorded as 1.84× against the inflated 8.22 GiB reference.)* Harness accounting:
 `params=4,412,682,112` over 652 tensors, 4,805,607,936 bytes (4.4756 GiB);
 on-disk `compressed.pt` 4,805,829,533 bytes. Quantizing the tied embedding as
 well would approach 1.97×; untried so far.
@@ -102,8 +113,10 @@ This confirms the INT8 baseline's odd accounting: it reported
 
 **Consequences for method 1 (INT8 RTN):**
 
-- Its real compression is **2.00×**, not the reported 1.84× — dropping the
-  redundant int8 copy of `lm_head` saves ~371 MiB (4.4756 GiB → ~4.11 GiB).
+- As shipped its compression is **1.67×** against the true 7.4924 GiB
+  reference (not the 1.84× first recorded, which used the inflated denominator).
+  Dropping the redundant int8 copy of `lm_head` would save ~371 MiB
+  (4.4756 → ~4.11 GiB), giving **1.82×**.
 - State_dict order puts `model.embed_tokens.weight` before `lm_head.weight`, so
   the int8-dequantized values landed last and **the embedding was actually
   quantized** in the evaluated model, contrary to that method's log message.
@@ -184,7 +197,8 @@ Source: Frantar et al., *GPTQ* (arXiv:2210.17323); Chee et al., *QuIP*
 Math-domain to match the target benchmark, and disjoint from MMLU-Pro so there
 is no test-set contamination.
 
-**Result.** _(pending — ablation job below)_
+**Result.** Best arm of the ablation below: 0.8900 at limit 200, statistically
+indistinguishable from bf16 (paired p=0.18) at 3.03x compression.
 
 ### Ablation: 2×2 over rotation × rounding
 
@@ -202,13 +216,48 @@ difference and the rotation only pays inside the GPTQ column, via the Hessian.
 Arms are ordered so the control and full-stage-B arms finish first, and the job
 is resumable (skips any arm whose result JSON already exists).
 
+**Result.** Job 285774, `math` limit=200, batch 8, 1xA40, ~6.7h wall clock.
+
 | Arm | MMLU-Pro math acc | parse | size |
 | --- | ---: | ---: | ---: |
-| bf16 | | | 8.22 GiB |
-| int4_rtn_norot | | | |
-| int4_rtn_rht | | | |
-| int4_gptq_norot | | | |
-| int4_gptq_rht | | | |
+| bf16 | 0.8650 (173/200) | 0.9600 | 7.4924 GiB |
+| int4_rtn_norot | 0.8200 (164/200) | 0.9200 | 2.4696 GiB (3.03x) |
+| int4_rtn_rht | 0.8450 (169/200) | 0.9600 | 2.4696 GiB (3.03x) |
+| int4_gptq_norot | 0.8500 (170/200) | 0.9400 | 2.4696 GiB (3.03x) |
+| int4_gptq_rht | **0.8900 (178/200)** | 0.9550 | 2.4696 GiB (3.03x) |
+
+All four arms are **byte-identical in size** (2,651,732,992 B): the rotation
+costs 4 bytes (a PRNG seed) and GPTQ changes weight *values*, not the storage
+format. So the square is a pure accuracy comparison at fixed compression.
+
+**Paired analysis.** The arms agree on most questions, so accuracy totals waste
+information; exact McNemar on the 200 shared examples:
+
+| comparison | lost | gained | net | McNemar p |
+| --- | ---: | ---: | ---: | ---: |
+| bf16 -> int4_rtn_norot | 13 | 4 | -9 | 0.049 |
+| bf16 -> int4_rtn_rht | 12 | 8 | -4 | 0.503 |
+| bf16 -> int4_gptq_norot | 7 | 4 | -3 | 0.549 |
+| bf16 -> int4_gptq_rht | 2 | 7 | +5 | 0.180 |
+| rotation within RTN row | 10 | 15 | +5 | 0.424 |
+| rotation within GPTQ column | 2 | 10 | +8 | 0.039 |
+| int4_rtn_norot -> int4_gptq_rht | 1 | 15 | +14 | 0.001 |
+
+**Verdict.** The prediction holds: rotation alone does nothing (p=0.42) and pays
+only once rounding is Hessian-aware (p=0.039). That is consistent with the
+offline weight-incoherence measurement -- Qwen3-4B's weight matrices are already
+near-incoherent, so the rotation cannot be helping by fixing *weight* outliers;
+it must be acting through the Hessian E[xx^T], where activation outliers live.
+Naive INT4 RTN is the only arm distinguishable from bf16 (p=0.049); the full
+stack is not (p=0.18).
+
+**Caveats.** (1) Nine tests at n=200 -- Bonferroni wants p<0.0056, so only the
+full-stack comparison survives correction. The mechanism result is *consistent
+with* the hypothesis, not established by it. (2) int4_gptq_rht scored +0.025
+*above* bf16, which cannot be a real effect and calibrates the noise band at
+roughly +/-2.5 points at this sample size. A full 1351-question run of the
+winning arm is needed for a number worth reporting (bf16 full-split is already
+known: 0.8756, job 283646).
 
 ---
 

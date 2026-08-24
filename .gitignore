@@ -4,3 +4,8 @@ evaluation/results/
 __pycache__/
 *.pyc
 *.pt
+
+# Keep the structured run log tracked; it is the analysis record.
+!evaluation/results/
+evaluation/results/*
+!evaluation/results/runs.jsonl

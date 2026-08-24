@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Append one structured run record to evaluation/results/runs.jsonl.
+
+Called at the end of every queued arm so that results accumulate in a single
+machine-readable log, independent of Slurm stdout. One JSON object per line:
+
+    {"tag", "submission", "config", "limit", "accuracy", "num_correct",
+     "num_examples", "parse_rate", "compressed_bytes", "compressed_params",
+     "ratio_vs_bf16", "job_id", "node", "seconds", "finished_at", ...}
+
+Usage:
+    python scripts/record_run.py --tag TAG --result path.json [--compressed p.pt]
+                                 [--submission DIR] [--config 'K=V,K=V']
+                                 [--limit N] [--seconds N]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import time
+from pathlib import Path
+
+# bf16 size of Qwen3-4B-Instruct-2507, for the compression ratio.
+#
+# MEASURED, not taken from the model card: 4,022,468,096 distinct params x 2
+# bytes, which matches the on-disk safetensors (8,044,982,000 B) to within the
+# header overhead. Do NOT use the 8.22 GiB figure that a naive walk of
+# state_dict() produces -- that counts the tied lm_head.weight twice and
+# inflates every compression ratio by ~9.7%.
+BF16_BYTES = 8_044_936_192
+
+RUNS = Path(__file__).resolve().parent.parent / "evaluation" / "results" / "runs.jsonl"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tag", required=True)
+    ap.add_argument("--result", required=True)
+    ap.add_argument("--compressed", default="")
+    ap.add_argument("--submission", default="")
+    ap.add_argument("--config", default="")
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--seconds", type=float, default=0.0)
+    args = ap.parse_args()
+
+    payload = json.loads(Path(args.result).read_text())
+    s = payload["summary"]
+
+    rec = {
+        "tag": args.tag,
+        "submission": args.submission,
+        "config": args.config,
+        "limit": args.limit,
+        "accuracy": s["accuracy"],
+        "num_correct": s["num_correct"],
+        "num_examples": s["num_examples"],
+        "parse_rate": s["parse_rate"],
+        "seconds": round(args.seconds, 1),
+        "job_id": os.environ.get("SLURM_JOB_ID", ""),
+        "node": socket.gethostname(),
+        "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "result_file": str(args.result),
+    }
+
+    # Size accounting, using the same counter the course harness uses.
+    if args.compressed and Path(args.compressed).exists():
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "evaluation"))
+        import torch
+        from eval_submission import count_total_size
+
+        obj = torch.load(args.compressed, map_location="meta", weights_only=False)
+        sd = obj.get("state_dict", obj) if isinstance(obj, dict) else obj
+        n_params, n_bytes = count_total_size(sd)
+        rec["compressed_params"] = n_params
+        rec["compressed_bytes"] = n_bytes
+        rec["on_disk_bytes"] = Path(args.compressed).stat().st_size
+        rec["ratio_vs_bf16"] = round(BF16_BYTES / n_bytes, 4) if n_bytes else None
+
+    RUNS.parent.mkdir(parents=True, exist_ok=True)
+    with RUNS.open("a") as f:
+        f.write(json.dumps(rec) + "\n")
+    print(f"[record] {args.tag}: acc={rec['accuracy']:.4f} -> {RUNS}")
+
+
+if __name__ == "__main__":
+    main()

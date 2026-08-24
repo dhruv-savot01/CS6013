@@ -1,0 +1,22 @@
+# Confirm the ablation winner on the full math split, then probe cheap variants.
+#
+#   TAG              SUBMISSION_DIR            LIMIT  [ENV=VAL ...]
+#
+# The 2x2 ablation (job 285774, n=200) picked int4_gptq_rht at 0.8900 vs bf16
+# 0.8650. At n=200 the binomial s.e. is ~0.024, so that gap is inside noise --
+# the full 1351-question split is what decides it. bf16 at 1351 is already
+# measured (0.8756, job 283646) and is re-run here so both arms share the exact
+# same harness invocation.
+#
+# Submit with:
+#   nohup bash scripts/queue_runs.sh scripts/plans/confirm.txt > logs/queue.out 2>&1 &
+
+full_bf16          -                         1351
+full_gptq_rht      rht_gptq_int4_submission  1351   CS6013_ROTATE=1
+
+# Variants at n=200 -- cheap probes, run after the decisive arms.
+# g=64 halves the scale-sharing group (4.25 bits vs 4.125) and usually buys
+# back some accuracy; more calibration data tests whether 128 sequences is
+# limiting the Hessian estimate.
+var_gptq_rht_g64   rht_gptq_int4_submission  200    CS6013_ROTATE=1 CS6013_GROUP=64
+var_gptq_rht_n256  rht_gptq_int4_submission  200    CS6013_ROTATE=1 CS6013_NSAMPLES=256

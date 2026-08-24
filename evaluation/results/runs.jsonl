@@ -1,0 +1,1 @@
+{"tag": "hist_bf16_full", "submission": "-", "config": "", "limit": 1351, "accuracy": 0.8756476683937824, "num_correct": 1183, "num_examples": 1351, "parse_rate": 0.9629903774981495, "seconds": 0.0, "job_id": "", "node": "login2.prajna.iitb.ac.in", "finished_at": "2026-08-25T03:26:00+0530", "result_file": "evaluation/results/int8_vs_bf16/bf16_math.json"}
