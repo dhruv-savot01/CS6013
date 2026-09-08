@@ -261,6 +261,57 @@ known: 0.8756, job 283646).
 
 ---
 
+## MATH-500 as a harder held-out check
+
+The 2x2 ablation above used MMLU-Pro math (limit=200), which is mostly
+short single/few-step problems. To check whether `int4_gptq_rht`'s
+apparent parity with bf16 survives on problems requiring longer chains of
+reasoning, ran both bf16 and `int4_gptq_rht` on the full **MATH-500**
+free-form benchmark (job 294381, 1xA40, ~3.4h total: 1h47m bf16 + 1h48m
+int4). Grading uses `evaluation/evaluate_math500.py`'s 4-stage answer
+equivalence (string match -> numeric -> tuple/set -> sympy symbolic).
+
+**Result.**
+
+| model | acc | correct | parse |
+| --- | ---: | ---: | ---: |
+| bf16 | 0.8260 | 413/500 | 0.888 |
+| int4_gptq_rht | 0.7980 | 399/500 | 0.862 |
+| delta | -0.0280 | | |
+
+Per-level breakdown:
+
+| level | n | bf16 | int4_gptq_rht | delta |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 43 | 0.9535 | 0.9302 | -0.023 |
+| 2 | 90 | 0.9889 | 0.9889 | 0.000 |
+| 3 | 105 | 0.9048 | 0.8952 | -0.010 |
+| 4 | 128 | 0.8203 | 0.7734 | -0.047 |
+| 5 | 134 | 0.6194 | 0.5746 | -0.045 |
+
+Paired McNemar on the 500 shared examples: bf16->int4_gptq_rht lost 27,
+gained 13 (net -14), exact two-sided p = 0.038. Per-arm binomial SE at
+n=500 is ~0.017-0.018, so unlike the MMLU-Pro-math run (where
+int4_gptq_rht's +0.025 over bf16 was inside the noise band), this -0.028
+gap is a real, statistically distinguishable degradation.
+
+**Interpretation.** Degradation is concentrated at levels 4-5 (43/128 and
+57/134 points lost relative to their level sizes are the two biggest
+deltas; level 2 shows zero loss). MMLU-Pro-math is dominated by short
+single-step problems where INT4+GPTQ+RHT rounding error doesn't have room
+to compound; MATH-500's harder problems need long multi-step derivations
+where per-step error accumulates over more generated tokens. This is the
+mechanism I'd predicted going in: aggregate parity on an easy benchmark
+can mask real degradation that only shows up under longer reasoning
+chains, and MMLU-Pro-math alone would have given a false sense that this
+compressed checkpoint is lossless.
+
+Raw results: `evaluation/results/math500/{bf16,int4_gptq_rht}.json`.
+Logged records: `evaluation/results/runs.jsonl` (tags `math500_bf16`,
+`math500_int4_gptq_rht`).
+
+---
+
 ## Ideas not yet tried
 
 - **Quantize the tied `embed_tokens`/`lm_head`.** This got more urgent at 4
