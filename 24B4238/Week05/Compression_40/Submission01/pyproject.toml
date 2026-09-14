@@ -1,0 +1,26 @@
+[project]
+name = "cs6013-24b4238-week05-compression40-submission01"
+version = "0.1.0"
+description = "CS6013 compression submission: RHT + GPTQ INT4 (attn=4b, mlp=4b, emb=4b), entropy-coded."
+requires-python = "==3.12.*"
+dependencies = [
+    "torch==2.10.0",
+    "transformers==5.15.0",
+    "accelerate==1.14.0",
+    "datasets==5.0.1",
+]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.uv]
+index-strategy = "unsafe-best-match"
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu126" }]
