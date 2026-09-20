@@ -4,7 +4,7 @@
 #SBATCH --qos=a40
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
-#SBATCH --time=12:00:00
+#SBATCH --time=36:00:00
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.out
 #
@@ -17,8 +17,11 @@
 #
 #   TAG         required. Short arm name; names the result json and the record.
 #   SUBMISSION  submission directory, or "-" to evaluate the raw bf16 model.
-#   LIMIT       number of MMLU-Pro math questions (default 200).
+#   LIMIT       number of questions (default 200).
 #   BATCH_SIZE  eval batch size (default 8).
+#   MODEL       HF model id (default Qwen/Qwen3.5-4B).
+#   DATASET     "mmlu_pro" (default, math category) or "math500".
+#   MAX_NEW_TOKENS  generation budget for math500 (default 2048).
 #   CS6013_*    passed through to the submission (ROTATE, GROUP, NSAMPLES, ...).
 #
 # Idempotent: an arm whose result json already exists is skipped, so a
@@ -31,7 +34,9 @@ REPO="$HOME/CS6013"
 cd "$REPO"
 
 PY="$REPO/.venv/bin/python"
-MODEL="Qwen/Qwen3-4B-Instruct-2507"
+MODEL="${MODEL:-Qwen/Qwen3.5-4B}"
+DATASET="${DATASET:-mmlu_pro}"
+MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-2048}"
 TAG="${TAG:?TAG is required}"
 SUBMISSION="${SUBMISSION:--}"
 LIMIT="${LIMIT:-200}"
@@ -99,14 +104,25 @@ PYEOF
   EVAL_TARGET="$RESTORED"
 fi
 
-echo "=== eval (math, limit=$LIMIT) ==="
-"$PY" evaluation/evaluate_mmlu_pro.py \
-  --model "$EVAL_TARGET" \
-  --categories math \
-  --limit "$LIMIT" \
-  --batch-size "$BATCH_SIZE" \
-  --dtype bfloat16 \
-  --output "$RESULT"
+if [ "$DATASET" = "math500" ]; then
+  echo "=== eval (MATH-500, limit=$LIMIT) ==="
+  "$PY" evaluation/evaluate_math500.py \
+    --model "$EVAL_TARGET" \
+    --limit "$LIMIT" \
+    --batch-size "$BATCH_SIZE" \
+    --max-new-tokens "$MAX_NEW_TOKENS" \
+    --dtype bfloat16 \
+    --output "$RESULT"
+else
+  echo "=== eval (MMLU-Pro math, limit=$LIMIT) ==="
+  "$PY" evaluation/evaluate_mmlu_pro.py \
+    --model "$EVAL_TARGET" \
+    --categories math \
+    --limit "$LIMIT" \
+    --batch-size "$BATCH_SIZE" \
+    --dtype bfloat16 \
+    --output "$RESULT"
+fi
 
 ELAPSED=$(( $(date +%s) - START ))
 

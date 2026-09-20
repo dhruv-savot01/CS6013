@@ -1,0 +1,16 @@
+# MATH-500 on Qwen/Qwen3.5-4B, v3: same as v2 (max_new_tokens=16384) but
+# resubmitted after fixing scripts/run_one.sbatch's --time from 12:00:00 to
+# 36:00:00 -- v2's bf16_v2/int8_v2/int4_v2/int4_quip_v2 all died (or were
+# about to die) at the 12h Slurm time cap before finishing, wasting ~12h of
+# GPU time each. v3 tags are new so they don't collide with v1/v2 result
+# files (run_one.sbatch skips a tag if its result json already exists).
+#
+# Submitted in PARALLEL via scripts/queue_parallel.sh (no --dependency
+# chaining), same as v1/v2.
+#
+#   TAG                    SUBMISSION_DIR             LIMIT  [ENV=VAL ...]
+
+math500_bf16_v3          -                          500    DATASET=math500 MAX_NEW_TOKENS=16384
+math500_int8_v3          int8_rtn_submission        500    DATASET=math500 MAX_NEW_TOKENS=16384
+math500_int4_v3          rht_int4_submission        500    DATASET=math500 MAX_NEW_TOKENS=16384 CS6013_ROTATE=0
+math500_int4_quip_v3     rht_gptq_int4_submission   500    DATASET=math500 MAX_NEW_TOKENS=16384 CS6013_ROTATE=1

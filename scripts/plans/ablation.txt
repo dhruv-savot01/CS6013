@@ -1,0 +1,15 @@
+# MATH-500 ablation of mixed_entropy_submission. Each arm = 1 compress + 3
+# stride-shards. Arms differ by exactly one change so the deltas attribute
+# cleanly:
+#   B  attn4 mlp4 emb=bf16  -> the INT4+GPTQ baseline, in the new codebase
+#   C  attn4 mlp4 emb4      -> C-B isolates quantizing the tied embedding
+#   D  attn4 mlp3 emb4      -> D-C isolates MLP mixed precision (already running)
+# Entropy coding is lossless, so it needs no arm: identical weights, smaller file.
+#
+# name | depends | sbatch args
+C_s1 | - | --job-name=cs6013-C-s1 --export=ALL,TAG=math500_abl_emb4,SUBMISSION=mixed_entropy_submission,SHARD=1,NUM_SHARDS=3,MAX_NEW_TOKENS=16384,BATCH_SIZE=8 scripts/run_math500_shard.sbatch
+C_s2 | - | --job-name=cs6013-C-s2 --export=ALL,TAG=math500_abl_emb4,SUBMISSION=mixed_entropy_submission,SHARD=2,NUM_SHARDS=3,MAX_NEW_TOKENS=16384,BATCH_SIZE=8 scripts/run_math500_shard.sbatch
+B_cmp | - | --job-name=cs6013-compress-B --export=ALL,TAG=math500_abl_int4base,SUBMISSION=mixed_entropy_submission,CS6013_BITS_ATTN=4,CS6013_BITS_MLP=4,CS6013_BITS_EMB=0,CS6013_ENTROPY=1 scripts/run_compress.sbatch
+B_s0 | B_cmp | --job-name=cs6013-B-s0 --export=ALL,TAG=math500_abl_int4base,SUBMISSION=mixed_entropy_submission,SHARD=0,NUM_SHARDS=3,MAX_NEW_TOKENS=16384,BATCH_SIZE=8 scripts/run_math500_shard.sbatch
+B_s1 | B_cmp | --job-name=cs6013-B-s1 --export=ALL,TAG=math500_abl_int4base,SUBMISSION=mixed_entropy_submission,SHARD=1,NUM_SHARDS=3,MAX_NEW_TOKENS=16384,BATCH_SIZE=8 scripts/run_math500_shard.sbatch
+B_s2 | B_cmp | --job-name=cs6013-B-s2 --export=ALL,TAG=math500_abl_int4base,SUBMISSION=mixed_entropy_submission,SHARD=2,NUM_SHARDS=3,MAX_NEW_TOKENS=16384,BATCH_SIZE=8 scripts/run_math500_shard.sbatch

@@ -1,0 +1,11 @@
+# MATH-500 comparison on Qwen/Qwen3.5-4B: baseline + 3 compression arms.
+# Submitted in PARALLEL (no --dependency chaining) via a plain sbatch loop,
+# not scripts/queue_runs.sh -- the a40 partition has enough idle/mix nodes
+# for 4 concurrent single-GPU jobs.
+#
+#   TAG                SUBMISSION_DIR             LIMIT  [ENV=VAL ...]
+
+math500_bf16         -                          500    DATASET=math500
+math500_int8         int8_rtn_submission        500    DATASET=math500
+math500_int4         rht_int4_submission        500    DATASET=math500 CS6013_ROTATE=0
+math500_int4_quip    rht_gptq_int4_submission   500    DATASET=math500 CS6013_ROTATE=1

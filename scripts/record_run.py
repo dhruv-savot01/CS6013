@@ -22,14 +22,16 @@ import socket
 import time
 from pathlib import Path
 
-# bf16 size of Qwen3-4B-Instruct-2507, for the compression ratio.
+# bf16 size of the target model's TEXT backbone (Qwen/Qwen3.5-4B, loaded via
+# AutoModelForCausalLM -> Qwen3_5ForCausalLM), for the compression ratio.
 #
-# MEASURED, not taken from the model card: 4,022,468,096 distinct params x 2
-# bytes, which matches the on-disk safetensors (8,044,982,000 B) to within the
-# header overhead. Do NOT use the 8.22 GiB figure that a naive walk of
-# state_dict() produces -- that counts the tied lm_head.weight twice and
-# inflates every compression ratio by ~9.7%.
-BF16_BYTES = 8_044_936_192
+# MEASURED: sum(p.numel() for p in model.parameters()) = 4,205,751,296 unique
+# params (tied lm_head/embed_tokens counted once) x 2 bytes. The checkpoint on
+# disk is 9,319,828,096 B because Qwen3.5-4B ships as a vision-language model;
+# AutoModelForCausalLM resolves the text-only class and never loads the vision
+# tower, so those bytes are not part of what we compress or restore -- do not
+# use the on-disk total here.
+BF16_BYTES = 8_411_502_592
 
 RUNS = Path(__file__).resolve().parent.parent / "evaluation" / "results" / "runs.jsonl"
 

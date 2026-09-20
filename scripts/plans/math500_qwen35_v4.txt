@@ -1,0 +1,20 @@
+# MATH-500 on Qwen/Qwen3.5-4B, v4: bf16 / int8 / int4_quip only (plain int4
+# without rotation+GPTQ is skipped -- v1 already showed it's clearly worse,
+# no need to re-confirm at the corrected 16384-token budget). Exactly 3 arms
+# so all of them run immediately under the a40 QOS's 3-concurrent-job cap,
+# no PENDING wait for a 4th slot.
+#
+# Uses the now-checkpointed evaluate_math500.py (each graded example is
+# flushed to <output>.checkpoint.csv immediately, and a re-run with the same
+# --output resumes from it) plus the 36h time limit in run_one.sbatch, so a
+# repeat of the v2/v3 12h-time-limit data loss is no longer possible: if a
+# job like this dies for any reason, resubmitting the exact same TAG resumes
+# instead of starting over.
+#
+# Submitted in PARALLEL via scripts/queue_parallel.sh.
+#
+#   TAG                    SUBMISSION_DIR             LIMIT  [ENV=VAL ...]
+
+math500_bf16_v4          -                          500    DATASET=math500 MAX_NEW_TOKENS=16384
+math500_int8_v4          int8_rtn_submission        500    DATASET=math500 MAX_NEW_TOKENS=16384
+math500_int4_quip_v4     rht_gptq_int4_submission   500    DATASET=math500 MAX_NEW_TOKENS=16384 CS6013_ROTATE=1

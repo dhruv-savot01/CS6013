@@ -32,7 +32,7 @@
 # LIMIT questions).
 #
 # Usage:
-#   sbatch scripts/run_int4_ablation.sbatch [LIMIT] [BATCH_SIZE]
+#   sbatch scripts/experiments/run_int4_ablation.sbatch [LIMIT] [BATCH_SIZE]
 # Defaults: LIMIT=200 (~1h/arm), BATCH_SIZE=8.
 #
 # A full 1351-question sweep of all four arms does NOT fit in one job; run the

@@ -8,13 +8,13 @@ import re
 import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 import torch
 from tqdm.auto import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizerBase
 
-DEFAULT_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
+DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
 
 BOXED_INSTRUCTION = (
     "Answer the following multiple-choice question. Reason carefully, but keep "
@@ -183,7 +183,16 @@ def generate_responses(
     temperature: float = 0.0,
     batch_size: int = 4,
     desc: str = "Generating",
+    on_batch: Callable[[int, list[str]], None] | None = None,
 ) -> list[str]:
+    """Batch-generate ``prompts``.
+
+    ``on_batch(start_index, batch_responses)`` is called after each batch is
+    decoded, before the next batch starts -- callers use this to persist
+    results incrementally (see ``evaluate_math500.run_math_eval``), so a job
+    killed mid-run (e.g. by a Slurm time limit) does not lose everything
+    generated so far.
+    """
     responses: list[str] = []
     do_sample = temperature > 0
     pbar = tqdm(total=len(prompts), desc=desc, unit="ex")
@@ -218,10 +227,14 @@ def generate_responses(
 
             outputs = model.generate(**inputs, **gen_kwargs)
             prompt_lens = inputs["attention_mask"].sum(dim=1).tolist()
+            batch_responses: list[str] = []
             for i, output in enumerate(outputs):
                 generated = output[int(prompt_lens[i]) :]
                 text = tokenizer.decode(generated, skip_special_tokens=True)
-                responses.append(text)
+                batch_responses.append(text)
+            responses.extend(batch_responses)
+            if on_batch is not None:
+                on_batch(start, batch_responses)
             pbar.update(len(batch_prompts))
     finally:
         pbar.close()

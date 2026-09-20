@@ -4,8 +4,14 @@ evaluation/results/
 __pycache__/
 *.pyc
 *.pt
+scripts/tmp/
+
+# TA-provided materials, not part of the submission
+updated_instructions.pdf
+cs6013ProjectGrading*.csv
 
 # Keep the structured run log tracked; it is the analysis record.
 !evaluation/results/
 evaluation/results/*
 !evaluation/results/runs.jsonl
+cs6013ProjectGrading*

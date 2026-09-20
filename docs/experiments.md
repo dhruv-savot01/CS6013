@@ -32,7 +32,7 @@ category** (1351 questions in the `test` split). Same MCQ + `\boxed{X}` format
 and the same harness the course eval uses, so numbers transfer directly.
 
 ```bash
-sbatch scripts/run_int8_vs_bf16.sbatch [LIMIT] [BATCH_SIZE]   # default 200 8
+sbatch scripts/experiments/run_int8_vs_bf16.sbatch [LIMIT] [BATCH_SIZE]   # default 200 8
 ```
 
 Cluster note: every `sbatch` needs an explicit `--qos` matching the partition
@@ -202,7 +202,7 @@ indistinguishable from bf16 (paired p=0.18) at 3.03x compression.
 
 ### Ablation: 2×2 over rotation × rounding
 
-`sbatch scripts/run_int4_ablation.sbatch [LIMIT] [BATCH_SIZE]` (default 200 / 8)
+`sbatch scripts/experiments/run_int4_ablation.sbatch [LIMIT] [BATCH_SIZE]` (default 200 / 8)
 
 |  | no rotation | + RHT |
 | --- | --- | --- |
@@ -309,6 +309,520 @@ compressed checkpoint is lossless.
 Raw results: `evaluation/results/math500/{bf16,int4_gptq_rht}.json`.
 Logged records: `evaluation/results/runs.jsonl` (tags `math500_bf16`,
 `math500_int4_gptq_rht`).
+
+---
+
+## Model switch: Qwen3-4B-Instruct-2507 -> Qwen/Qwen3.5-4B
+
+Everything above this section targets the old model. The project's target
+model changed to `Qwen/Qwen3.5-4B`. This is a materially different
+architecture, not a version bump: it is natively a vision-language model
+(`Qwen3_5ForConditionalGeneration`, config `model_type: qwen3_5`) with a
+**hybrid linear-attention / full-attention decoder** -- of 32 layers, 28 use
+gated linear attention (short causal conv + gated delta net, `linear_attn.*`
+Linear submodules) and only 4 use standard full attention
+(`layer_types` in the HF config). `AutoModelForCausalLM.from_pretrained`
+resolves the text-only `Qwen3_5ForCausalLM` class, which happens to expose
+`model.model.{layers,embed_tokens,rotary_emb}` in the same shape the existing
+RHT/GPTQ code already assumed, and every `nn.Linear` submodule (including the
+linear-attention block's `in_proj_qkv`/`in_proj_z`/`in_proj_b`/`in_proj_a`/
+`out_proj`) has shapes compatible with the existing block-Hadamard rotation
+and GPTQ code -- confirmed on a meta-device skeleton before spending any GPU
+time, and no submission code needed to change. Text-only params: 4,205,751,296
+(8,411,502,592 B bf16) -- this is the new `BF16_BYTES` reference in
+`scripts/record_run.py`, and it excludes the vision tower (checkpoint on disk
+is 9,319,828,096 B) since that's never loaded via `AutoModelForCausalLM`.
+`int8_rtn_submission/code.py`'s tied-embedding bug (same issue documented
+above for the RHT submissions -- `lm_head.weight` and `embed_tokens.weight`
+alias one storage but both keys appear in `state_dict()`) was fixed at this
+point, since nothing had been submitted for grading yet.
+
+### MATH-500 on Qwen3.5-4B: a token-budget lesson, then real numbers
+
+First pass (`math500_{bf16,int8,int4,int4_quip}`, `max_new_tokens=2048`,
+job 294381-equivalent run) gave surprisingly bad numbers -- bf16 only 0.448.
+Cause: Qwen3.5-4B is a reasoning model (`<think>...</think>` chain-of-thought,
+confirmed by inspecting raw generations), and 27-34% of generations were
+truncated mid-`<think>` before ever reaching `\boxed{}`. These numbers are
+kept only as a truncation-artifact data point, not a real result:
+
+| arm | acc (2048 tok) | parse |
+| --- | ---: | ---: |
+| bf16 | 0.4480 | 0.728 |
+| int8 (rtn) | 0.4540 | 0.734 |
+| int4_quip (rht+gptq) | 0.4120 | 0.714 |
+| int4 (rtn, no rotation) | 0.2700 | 0.660 |
+
+Raising `max_new_tokens` to 16384 (batch_size=8) hit a second, unrelated
+problem: batched generation waits for the slowest sequence in the batch, so
+one long-reasoning straggler per batch inflated batches from ~90s to ~25min,
+and both attempts (`_v2`, then `_v3`) were killed by `run_one.sbatch`'s
+original `--time=12:00:00` limit at 40-48% complete, writing zero results.
+Fixed by (1) raising the time limit to 36h (`scripts/run_one.sbatch`) and
+(2) adding per-example checkpointing to `evaluate_math500.py` --
+`run_math_eval` now flushes one CSV row per graded example to
+`<output>.checkpoint.csv` as it goes, and resumes from that file on a rerun
+(skips already-graded `example_id`s) -- so a future time-limit or node failure
+loses at most the last unflushed batch, not the whole run. Plain `int4` (no
+rotation, no GPTQ) was dropped from the corrected pass: the 2048-token data
+already showed it clearly worst, not worth re-confirming at 3x the compute.
+
+**Result** (`math500_{bf16,int8,int4_quip}_v4`, `max_new_tokens=16384`,
+~25.5h wall clock per arm on 1xA40, run in parallel across 3 GPUs):
+
+| arm | acc | correct | parse | level 1 | level 2 | level 3 | level 4 | level 5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bf16 | **0.8400** | 420/500 | 0.912 | 0.9535 | 0.9667 | 0.8667 | 0.8516 | 0.6866 |
+| int8 (rtn) | 0.8000 | 400/500 | 0.920 | 0.9070 | 0.9222 | 0.8381 | 0.8203 | 0.6343 |
+| int4_quip (rht+gptq) | 0.6760 | 338/500 | 0.860 | 0.9070 | 0.8556 | 0.7333 | 0.6562 | 0.4552 |
+
+**This is the opposite of the old model's MMLU-Pro-math result.** On
+Qwen3-4B-Instruct-2507, RHT+GPTQ INT4 was statistically indistinguishable
+from bf16 (docs above, McNemar p=0.18). On Qwen3.5-4B's MATH-500, it costs a
+real, monotonically-widening 16.4 points overall and 23.1 points at level 5 --
+degradation grows with problem difficulty at every step (bf16 > int8 >
+int4_quip, gap widening from level 1 to level 5 in lockstep). Two candidate
+explanations, not yet disentangled: (a) MATH-500 is simply harder than
+MMLU-Pro-math and gives rounding error more room to compound over longer
+reasoning chains (the mechanism already argued for the old model); (b) the
+GPTQ/RHT code was designed and only ever validated against a plain
+multi-head-attention transformer, and may be doing a systematically worse job
+on the 28/32 hybrid linear-attention layers it hasn't been tuned for (e.g. the
+tiny `in_proj_b`/`in_proj_a` gating projections, or the interaction between
+per-row rotation and the linear-attention recurrence). Worth checking before
+using this compression scheme's numbers in the report as-is.
+
+Raw checkpoint CSVs: `evaluation/results/queue/math500_*_v4.checkpoint.csv`.
+Logged records: `evaluation/results/runs.jsonl` (tags `math500_bf16_v4`,
+`math500_int8_v4`, `math500_int4_quip_v4`).
+
+---
+
+## Rotation audit + fast probe: why INT4 costs 16 points, and what 10% needs
+
+After the v4 result, the first question was whether the QuIP rotation is
+simply implemented wrong on this architecture. **It is not.** Four checks:
+
+1. **Round-trip exact.** `inverse(forward(W)) == W` to ~1e-6 for every shape
+   in this model, including the odd `(32, 2560)` gate projections (block size
+   correctly degrades to 32 there via `_largest_pow2_divisor`).
+2. **Hessian transform correct.** `tr(E H E^T) == tr(E' H' E'^T)` to 1e-7
+   with `E' = U E R`, confirming `H' = R^T H R` is both the right identity and
+   correctly implemented, and that the output rotation `U` drops out.
+3. **Incoherence works.** max/RMS on outlier-laden weights: 80 -> 5.4.
+4. **The smoking gun** (`scripts/tmp/audit_layer_error.py`): after rotation,
+   *every* module type converges to the same relative INT4 error --
+
+   | module | shape | relerr no-rot | relerr rot |
+   | --- | --- | ---: | ---: |
+   | linear_attn.in_proj_a | (32, 2560) | 13.13% | 11.695% |
+   | linear_attn.in_proj_b | (32, 2560) | 13.01% | 11.695% |
+   | linear_attn.in_proj_qkv | (8192, 2560) | 12.07% | 11.721% |
+   | linear_attn.out_proj | (2560, 4096) | 12.36% | 11.717% |
+   | mlp.gate_proj | (9216, 2560) | 12.00% | 11.724% |
+   | self_attn.o_proj | (2560, 4096) | 12.68% | 11.712% |
+   | self_attn.v_proj | (1024, 2560) | 12.63% | 11.713% |
+
+   That flat 11.71-11.72% column is exactly what working incoherence
+   processing looks like: the rotation Gaussianizes every matrix, so they all
+   land on the same floor. And that floor is the *theoretical* one -- a
+   uniform 4-bit quantizer on Gaussian weights with group-128 amax scaling has
+   step ~0.387 sigma, predicting sqrt(step^2/12) ~ 11.2% vs 11.7% measured.
+
+**Conclusion: the INT4 arm is sitting on the information-theoretic floor for
+scalar quantization.** There is no bug to fix and no headroom left in scalar
+4-bit. Going below it requires vector/lattice quantization (QuIP#'s E8
+codebook, AQLM's learned codebooks) -- the shaping gain those papers exist to
+capture -- not a better scalar rounder.
+
+Two other candidate bugs were checked and eliminated: the hybrid architecture
+passes **identical** forward kwargs to linear- and full-attention layers (so
+GPTQ's replay of layer-0 kwargs is safe here), and excluding the
+linear-attention gates from quantization changes KL by only 1.4% (the gate
+hypothesis -- that quantizing the per-head decay/write gates destabilizes the
+recurrence -- is wrong).
+
+### scripts/quant_probe.py -- a fast proxy for iteration
+
+A MATH-500 arm costs ~25 GPU-hours, which makes hypothesis testing impossible
+against a deadline. `scripts/quant_probe.py` measures perplexity and mean
+per-token `KL(bf16 || quantized)` on held-out GSM8K text in **~20 seconds per
+policy**, and supports arbitrary module-selection policies, bit widths,
+embedding quantization, and pruning. Everything below came from it.
+
+**Bit-width curve** (all Linears, rotated RTN, group 128):
+
+| bits | ppl | d_ppl | KL/token |
+| ---: | ---: | ---: | ---: |
+| bf16 | 2.6649 | - | - |
+| 8 | 2.6655 | +0.0006 | 0.00065 |
+| 4 | 2.7784 | +0.1135 | 0.048 |
+| 3 | 4.0884 | +1.4236 | 0.433 |
+| 2 | 489949.9 | - | 12.20 |
+
+Scalar quantization falls off a cliff below 4 bits and is *destroyed* at 2.
+
+**Sensitivity by module group** (INT4): attention-side projections take
+~20.2 KL per billion params quantized vs ~10.8 for MLP -- **2x more sensitive
+per parameter**, which is the argument for spending bits unevenly.
+
+**Pruning** (no retraining) is strictly dominated:
+
+| method | stored bits/weight | ppl | KL/token |
+| --- | ---: | ---: | ---: |
+| INT4 quant | 4.125 | 2.778 | 0.048 |
+| 50% unstructured magnitude | ~9 (mask + fp16) | 4.130 | 0.450 |
+| 2:4 semi-structured | ~9-10 | 11.914 | 1.495 |
+
+50% unstructured pruning buys exactly 3-bit-quantization quality at 9 bits of
+storage; 2:4 (a constrained 50% prune, so necessarily worse) is far worse
+still. Both cost roughly double INT4's bits while doing 10-30x the damage.
+Pruning is not competitive for a pure memory target without recovery
+fine-tuning.
+
+### The embedding is the binding constraint
+
+Qwen3.5-4B's vocab is 248,320, so the tied embedding is 635.7M params =
+**1271 MB in bf16 -- 41% of the current INT4 checkpoint**, and more than the
+entire ~841 MB that a 10%-of-bf16 target allows. Quantizing it is not
+optional. Measured cost of doing so:
+
+| config | linears | embedding | total | ratio | ppl |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v4 (today) | INT4 1840 MB | bf16 1271 MB | 3113 MB | 2.70x | 2.778 |
+| + INT4 embedding | INT4 1840 MB | INT4 328 MB | 2170 MB | **3.89x** | 2.829 |
+
+**953 MB saved for +0.05 ppl** -- the single biggest win currently available,
+and it has never been in any submitted arm.
+
+### What 10% actually requires
+
+Target 841 MB against 8,411,502,592 B bf16. Even with the embedding at 2 bits
+(159 MB), the 3.569B Linear params must fit in ~680 MB = **~1.5 bits/weight**.
+Scalar RTN at 2 bits already gives ppl 490,000, so this is out of reach for
+scalar methods by a wide margin and needs, roughly in order of value:
+
+1. **Vector / lattice quantization** (E8 as in QuIP#, or AQLM codebooks) --
+   the only family that functions at ~2 bits and below.
+2. **Quantized embedding** -- mandatory, and cheap (above).
+3. **Recovery fine-tuning / distillation** -- every sub-3-bit result in the
+   literature depends on it.
+4. **Mixed precision** -- attention 2x more sensitive per param than MLP.
+
+### A caveat on the v4 numbers themselves
+
+INT8 measures KL 0.00065/token -- distributionally almost identical to bf16 --
+yet scored 0.800 vs bf16's 0.840 on MATH-500. A model that close should not
+lose 4 points. The likely explanation is greedy-decoding chaos: one flipped
+token early in a 16k-token chain diverges the whole derivation. That implies
+single greedy MATH-500 runs carry substantially wider effective error bars
+than the binomial s.e. suggests, and 2-4 point gaps between arms should not be
+over-interpreted.
+
+---
+
+## Orientation search on the loss-preserving manifold -- negative result
+
+**Idea.** Certain transformations leave a transformer's function exactly
+unchanged: orthogonal rotations folded through the residual stream (QuaRot,
+arXiv:2404.00456), per-channel scale migration between consecutive linears
+(SmoothQuant/AWQ), and permutations. They form a manifold of functionally
+identical models, so moving along it costs *nothing* in loss while changing
+quantization error -- "stay at the local minimum, change the orientation".
+SpinQuant (arXiv:2405.16406) *learns* a rotation on that manifold.
+
+Our setup has *more* freedom than QuaRot: because Track 1 restores to dense
+bf16, the rotation is undone at restore time, so it need not be absorbable into
+the architecture -- any orthogonal matrix is legal. And only a 4-byte PRNG seed
+is stored, so trying N rotations and keeping the best costs zero bytes. We had
+never asked whether seed `0x5EED` is any good.
+
+**Measured** (`scripts/rotation_search.py`, 24 seeds x 4 real layers, INT4,
+group 128; loss proxy is `tr(E H E^T)` with a power-law-spectrum Hessian):
+
+| layer | weight relerr spread | Hessian-wtd best/mean |
+| --- | ---: | ---: |
+| linear_attn.in_proj_qkv (8192, 2560) | 0.039 pp | 1.004x |
+| linear_attn.in_proj_z (4096, 2560) | 0.034 pp | 1.003x |
+| mlp.gate_proj (9216, 2560) | 0.014 pp | 1.001x |
+
+**Verdict: no exploitable headroom.** Best-of-24 improves the loss proxy by
+0.1-0.4%. The prediction going in was that weight error would be flat (it is --
+all seeds sit on the 11.71% Gaussian floor) but that the *Hessian-weighted*
+error would vary usefully. It does not.
+
+**Why, and this is the useful part.** The random Hadamard makes the
+quantization error **isotropic**. For isotropic `E`,
+`tr(E H E^T) ~ (||E||_F^2 / d) tr(H)` -- it depends only on the error
+*magnitude*, not its orientation, so every random rotation is interchangeable.
+That is concentration of measure: in high dimension all random rotations
+Gaussianize and isotropize identically.
+
+The consequence is a genuine trade-off worth stating: **isotropy is exactly what
+incoherence processing buys, and it is exactly what removes any ability to steer
+error into loss-insensitive directions.** You cannot have both. Sampling
+orientations therefore cannot help; only *optimizing* to a structured,
+deliberately non-isotropic rotation can (which is why SpinQuant's gradient
+descent works where seed search does not).
+
+## E8 lattice quantization at a *verified* rate
+
+First attempt (`e8_quant` in `scripts/quant_probe.py`) scaled the lattice to a
+target point count but then clamped lattice *coordinates* to [-1, 1] -- a cube,
+not the ball the count assumed, which holds ~63x more points. Its rate therefore
+drifted above the label: the "2-bit" setting measured 2.28 bits/weight actual,
+and the "4-bit" setting's entropy estimate saturated (1,310,300 distinct
+codewords for exactly 1,310,300 blocks -- every block got a unique codeword, so
+the plug-in estimator just returns log2(N)). **Numbers from that version are not
+rate-certified and are discarded.**
+
+`scripts/e8_codebook.py` fixes this by enumerating an explicit codebook of
+exactly `2^k` lowest-norm E8 points, making the rate `k/8` bits/weight by
+construction. The enumeration is verified against E8's theta series: shell
+counts at norm^2 = 0, 2, 4, 6, 8, 10 come out 1, 240, 2160, 6720, 17520, 30240,
+matching the known values exactly. The 2-bit codebook is 2^16 points spanning
+norm^2 in [0, 12].
+
+**Result at a genuine 2.000 bits/weight:**
+
+| quantizer | rate | ppl | d_ppl | KL/token |
+| --- | ---: | ---: | ---: | ---: |
+| bf16 | 16 | 2.6649 | - | - |
+| scalar RTN | 2.0 | 489949.9 | - | 12.205 |
+| **E8, exact 2^16 codebook** | **2.0** | **20.339** | +17.674 | 2.056 |
+| E8, MLP layers only | 2.0 | 4.232 | +1.567 | 0.427 |
+| scalar RTN (for scale) | 3.0 | 4.088 | +1.424 | 0.433 |
+
+The lattice works, and dramatically: at matched rate it turns a destroyed model
+(ppl 490k) into a merely damaged one (ppl 20.3), a ~24,000x difference in
+perplexity. But 20.3 against bf16's 2.67 is **not a usable model**, so *2 bits
+is not reachable by lattice quantization alone*.
+
+That agrees with the literature rather than contradicting it. QuIP# reaches
+usable 2-bit only by stacking three things absent from this measurement: a
+structured E8P codebook, **adaptive rounding (LDLQ/GPTQ) in place of the plain
+nearest-codeword RTN measured here**, and **fine-tuning**. What is measured
+above is the weakest form of the method, which makes the remaining two
+ingredients the priority rather than a nice-to-have.
+
+Note also that exact-rate E8 at 4 bits would need a 2^32-codeword table, which
+cannot be enumerated; higher rates require residual / multi-stage quantization
+(e.g. 2 bits + 2 bits on the residual).
+
+**Cost caveat for planning.** The cheap-iteration property of
+`scripts/quant_probe.py` (~20 s/policy) holds for scalar, pruning and embedding
+sweeps but **not** for exact-rate lattice: brute-force nearest-codeword search
+over 65,536 codewords for ~446M 8-dim blocks is ~2e14 FLOPs, and measured
+814 s (MLP only) to 1284 s (all layers) per policy. A structured decoder would
+be needed before lattice experiments can iterate quickly.
+
+---
+
+## Quantization-aware reconstruction (STE) -- works, +42% MSE
+
+`scripts/qat_layer_recon.py`. A Track-1 artifact restores from the compressed
+checkpoint, so anything learned must be representable on the quantization grid.
+That rules out ordinary fine-tuning and rules out merging a LoRA (merged weights
+leave the grid), leaving quantization-aware training: train the quantized
+forward through a straight-through estimator and store `quant(W_master)`.
+
+Per-Linear rather than per-block, because the block version died with "backward
+through the graph a second time" -- Qwen3.5's gated-linear-attention layers cache
+a computed tensor internally, so the second backward re-enters the first
+iteration's freed graph, and detaching the cached forward kwargs did not reach
+it. Per-Linear sidesteps the recurrent internals and targets the objective that
+matters anyway: `min || quant(W) X^T - W_bf16 X^T ||^2`, i.e. exactly what GPTQ
+solves greedily in closed form.
+
+**First attempt diverged: -178% (3x worse than round-to-nearest).** Cause, worth
+recording because it is a trap: the quantization scale was recomputed from the
+optimizer's drifting master copy each step, so drift inflated amax -> inflated
+the step -> coarsened the grid -> raised the MSE, self-reinforcing and
+compounding with depth (-217% at block 0 to -585% at block 2). Adam moves each
+parameter by ~lr per step regardless of gradient scale, and lr=2e-4 against a
+weight std of ~0.015 is enormous.
+
+Fixed by (1) freezing the grid at `W0`, (2) making lr relative to each weight's
+std, (3) keeping the best iterate so it cannot regress below the RTN baseline.
+
+**Result (MetaMathQA calib, 3 blocks, INT4, 300 steps):** mean layer-output MSE
+reduction vs round-to-nearest **+42.30%**.
+
+| layer (block 2) | MSE reduction |
+| --- | ---: |
+| linear_attn.in_proj_b | +59.2% |
+| linear_attn.in_proj_a | +51.9% |
+| mlp.down_proj | +53.0% |
+| linear_attn.in_proj_qkv | +18.8% |
+| linear_attn.in_proj_z | +18.1% |
+| mlp.gate_proj / up_proj | +9.4% / +9.6% |
+
+Caveats: measured against **RTN, not GPTQ** (the shipped submission already uses
+GPTQ, which approximates this objective, so the fair comparison is STE vs GPTQ
+and has not been run), and it is layer-output MSE, not end-to-end KL.
+
+## Entropy-constrained / RDO rounding -- negative, and provably so
+
+`scripts/ecq_rdo.py`. Round-to-nearest minimizes distortion at a fixed *level
+count*, but memory is paid in *entropy*, so quantize against
+`min (w/s - c)^2 + lambda * (-log2 p(c))` instead -- entropy-constrained scalar
+quantization (Chou, Lookabaugh & Gray, IEEE T-IT 1989), the same rate-distortion
+optimized quantization video codecs use.
+
+First sweep used lambda in [0.0002, 0.02] and moved nothing (0.0028 bits). That
+range was 1-3 orders of magnitude too small: a rounding decision changes
+distortion by at most ~`1 - 2|delta|` ~ 1 while adjacent codes differ by ~0.2-1
+bit of rate, so the rate term only competes at lambda ~ 1/Delta_bits ~ 0.3-1.
+
+**Corrected sweep (6 real Linears, INT4, group 128):**
+
+| lambda | entropy | relerr | gap to Shannon (bits) |
+| ---: | ---: | ---: | ---: |
+| 0.00 (RTN) | 3.3853 | 11.722% | **0.293** |
+| 0.05 | 3.3782 | 11.734% | 0.287 |
+| 0.10 | 3.3709 | 11.771% | **0.284** (best) |
+| 0.20 | 3.3556 | 11.924% | 0.288 |
+| 0.35 | 3.3306 | 12.371% | 0.316 |
+| 0.50 | 3.2987 | 13.153% | 0.372 |
+| 1.00 | 3.1884 | 16.941% | 0.627 |
+| 2.00 | 2.8478 | 31.236% | 1.169 |
+
+**Verdict: not worth it.** The column to read is the *gap*, not the bits: RDO
+improves rate-distortion efficiency by 0.009 bits and then actively degrades it.
+The apparent bit savings at higher lambda are not savings -- more error is given
+up than the bits are worth.
+
+**Why, and this is the useful theory.** Gish & Pierce (1968) showed uniform
+quantization *with entropy coding* is already asymptotically optimal among scalar
+quantizers, within 0.254 bits of the rate-distortion bound; we measure 0.293. So
+round-to-nearest plus entropy coding already sits at the scalar optimum and no
+assignment rule can improve on it. This separates two things that look alike:
+
+| | size | recoverable |
+| --- | ---: | --- |
+| **Redundancy** -- non-uniform codes, 4.125 bits carrying 3.385 | 0.615 bits | **yes**, entropy coding, free |
+| **Space-filling loss** -- 1-D packing inefficiency | 0.254-0.29 bits | **no in 1-D**; needs dimension > 1 |
+
+RDO attacks the second with a one-dimensional tool, hence ~nothing. That bit is
+only available in higher dimensions, which is precisely the E8 result (at matched
+1.49-bit entropy: 42.83% error vs scalar's 46.17%).
+
+**Consequence for planning: ~5x is the scalar ceiling** (INT4 + quantized
+embedding + entropy coding, with STE recovering some accuracy). 8-10x requires
+vector quantization, where the 0.25 bits becomes available.
+
+---
+
+## mixed_entropy_submission: 19.1% reached, and it breaks the model
+
+`mixed_entropy_submission/code.py` stacks three measured changes on
+`rht_gptq_int4_submission`: entropy-coded codes (lossless), an INT4 tied
+embedding, and mixed precision (attention INT4 / MLP INT3, allocated by the
+measured 2x output-sensitivity gap between attention and MLP).
+
+**Build confirms the size projection exactly.** 2.931 coded bits/weight over
+4,204,789,760 params; checkpoint 1,608,173,554 B = 1.4977 GiB = **5.23x**
+against the 8,411,502,592 B bf16 reference -- **19.12% of original**, under the
+20% target. The codec was verified bit-exact before any GPU time was spent:
+restored weights are identical with and without entropy coding, at both widths
+(deflate 0.860x of packed at 4 bits, 0.623x at 3 bits -- the wasted bit from
+packing 3-bit codes into nibbles is recovered, so no bespoke 3-bit packing is
+needed). zlib lands at 3.438 bits/weight against the 3.385-bit entropy bound,
+capturing 94% of what a bespoke rANS would.
+
+**And the accuracy is a collapse.** MATH-500, 500 examples, max_new_tokens
+16384, evaluated as three disjoint stride-shards merged (job 309010-309013,
+~8.6h wall clock instead of ~25h):
+
+| level | bf16 | mixed 19.1% | drop |
+| --- | ---: | ---: | ---: |
+| 1 | 0.9535 | 0.6744 | -27.9 pp |
+| 2 | 0.9667 | 0.5667 | -40.0 pp |
+| 3 | 0.8667 | 0.4381 | -42.9 pp |
+| 4 | 0.8516 | 0.3516 | -50.0 pp |
+| 5 | 0.6866 | 0.1791 | -50.8 pp |
+| **all** | **0.8400** | **0.3900** | **-45.0 pp** |
+
+parse_rate 0.912 -> 0.726.
+
+The level-1/2 collapse is the diagnostic: a model that had merely run out of
+precision for *hard* problems would hold near bf16 on the easy ones. Losing 28
+and 40 points at levels 1-2, with parse rate falling to 0.73, means generation
+itself is impaired. **INT3 on the MLP is too aggressive** -- the 2x
+sensitivity advantage that justified spending the cheap bits there does not
+survive an actual bit being removed.
+
+This was the predicted risk, and the prediction was quantitatively close: the
+RTN probe measured KL 0.188 for this config versus 0.048 for plain INT4, and the
+estimate from that (0.40-0.55) bracketed the outcome at 0.390. **KL on held-out
+text is a usable early-warning signal for generation collapse** -- worth 20
+seconds before committing 25 GPU-hours.
+
+Sharding note: shards stride the dataset (`i::N`) rather than slicing it.
+MATH-500 is ordered by subject and level, so contiguous blocks would give each
+shard a skewed difficulty mix; striding keeps each shard distributionally
+identical to the whole and makes the merge exactly equal to an unsharded run.
+
+---
+
+## MATH-500 ablation of mixed_entropy_submission -- the embedding is free
+
+Three arms, each 1 compress + 3 disjoint stride-shards of MATH-500 (500
+examples, max_new_tokens 16384), differing by exactly one change so the deltas
+attribute cleanly. Entropy coding gets no arm because it is bit-exact lossless
+(verified directly): identical weights, smaller file.
+
+| arm | attn | mlp | emb | ratio | % of bf16 | MATH-500 | parse |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bf16 | - | - | - | 1.00x | 100% | 0.8400 | 0.912 |
+| B | 4 | 4 | bf16 | 2.96x | 33.8% | **0.7240** | 0.870 |
+| C | 4 | 4 | 4 | **4.49x** | **22.3%** | **0.7220** | 0.858 |
+| D | 4 | 3 | 4 | 5.23x | 19.1% | 0.3900 | 0.726 |
+| *shipped* int4_quip | 4 | 4 | bf16 | 2.70x | 37.0% | 0.6760 | 0.860 |
+
+**C - B = quantizing the tied embedding is free.** 361 vs 362 correct out of
+500 -- a 0.2 pp difference against a ~2 pp binomial s.e. This buys
+2.96x -> 4.49x at no measurable accuracy cost, and confirms the probe's
+prediction (+0.05 ppl, KL 0.048 -> 0.063) on the real benchmark. Given the
+embedding is 41% of an INT4 checkpoint at this vocabulary (248,320), it is the
+single highest-value change available and it had never been in a submitted arm.
+
+**D - C = INT3 on the MLP is catastrophic**, -33.2 pp. See the section above;
+the level-1/2 collapse shows the model is broken rather than precision-limited.
+
+Per-level, C degrades in the shape a *working* compressed model should --
+easy problems intact, loss concentrated where chains are long:
+
+| level | bf16 | C (22.3%) | D (19.1%) |
+| --- | ---: | ---: | ---: |
+| 1 | 0.9535 | 0.9302 | 0.6744 |
+| 2 | 0.9667 | 0.8889 | 0.5667 |
+| 3 | 0.8667 | 0.7905 | 0.4381 |
+| 4 | 0.8516 | 0.6797 | 0.3516 |
+| 5 | 0.6866 | 0.5299 | 0.1791 |
+
+### Run-to-run variance: differences under ~5 points are not real
+
+Arm B is the *same method* as the shipped `int4_quip` (INT4 GPTQ + RHT, bf16
+embedding) yet scored 0.7240 against its 0.6760 -- 4.8 pp apart from
+algorithmically equivalent pipelines. This corroborates the earlier INT8
+anomaly (KL 0.00065, distributionally almost identical to bf16, yet 4 points
+down on MATH-500).
+
+The mechanism is greedy decoding over long chains: one flipped token early in a
+16k-token derivation diverges everything after it, so per-question outcomes are
+close to a coin flip on borderline problems regardless of how small the weight
+perturbation is. **Consequence for the report: single-run MATH-500 gaps below
+~5 points should not be interpreted**, which also means C's apparent +4.6 pp
+over the shipped model is parity, not an improvement. The compression ratio is
+the real gain there.
+
+**Verdict: arm C is the submission candidate.** 4.49x / 22.3% at 0.7220,
+dominating the shipped 2.70x / 0.6760 on both axes. 20% was not reached: D
+proves the last ~0.02 effective bits is where this model fails, and the scalar
+levers for recovering it are exhausted (RDO -> 0.009 bits, pruning strictly
+dominated, rotation search -> 0.3%). Going below ~22% needs vector quantization
+plus recovery fine-tuning, both measured as real but neither a two-day build.
 
 ---
 

@@ -29,6 +29,7 @@ Usage
 from __future__ import annotations
 
 import argparse
+import csv
 import re
 import sys
 from collections import defaultdict
@@ -321,23 +322,69 @@ def build_math500_examples(
     ]
 
 
+CHECKPOINT_FIELDS = ["example_id", "gold", "prediction", "correct", "level", "subject", "response"]
+
+
+def _load_checkpoint(checkpoint_csv: Path) -> dict[str, EvalPrediction]:
+    """Load already-graded examples from a prior (possibly killed) run."""
+    done: dict[str, EvalPrediction] = {}
+    if not checkpoint_csv.exists():
+        return done
+    with open(checkpoint_csv, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            done[row["example_id"]] = EvalPrediction(
+                example_id=row["example_id"],
+                gold=row["gold"],
+                prediction=row["prediction"] or None,
+                correct=row["correct"] == "True",
+                response=row["response"],
+                metadata={"level": row["level"], "subject": row["subject"]},
+            )
+    return done
+
+
 def run_math_eval(
-    examples, model, tokenizer, *, max_new_tokens, temperature, batch_size
+    examples,
+    model,
+    tokenizer,
+    *,
+    max_new_tokens,
+    temperature,
+    batch_size,
+    checkpoint_csv: str | Path | None = None,
 ) -> list[EvalPrediction]:
-    responses = generate_responses(
-        model,
-        tokenizer,
-        [ex.prompt for ex in examples],
-        max_new_tokens=max_new_tokens,
-        temperature=temperature,
-        batch_size=batch_size,
-        desc="MATH-500",
-    )
-    predictions = []
-    for ex, response in zip(examples, responses):
-        pred = extract_boxed(response)
-        predictions.append(
-            EvalPrediction(
+    """Run generation + grading, checkpointing every batch to a CSV.
+
+    ``evaluate.py`` writes its aggregate result JSON only after every example
+    finishes -- a job killed mid-run (Slurm time limit, OOM, preemption) loses
+    all of it. Writing one CSV row per graded example, flushed immediately,
+    means the examples already done survive that kill, and re-running with the
+    same ``checkpoint_csv`` resumes instead of starting over.
+    """
+    checkpoint_path = Path(checkpoint_csv) if checkpoint_csv else None
+    done = _load_checkpoint(checkpoint_path) if checkpoint_path else {}
+    remaining = [ex for ex in examples if ex.example_id not in done]
+    if done:
+        print(f"[checkpoint] resuming from {checkpoint_path}: {len(done)} already done, {len(remaining)} remaining")
+
+    predictions: list[EvalPrediction] = list(done.values())
+
+    csv_file = None
+    csv_writer = None
+    if checkpoint_path is not None and remaining:
+        checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        is_new = not checkpoint_path.exists()
+        csv_file = open(checkpoint_path, "a", newline="", encoding="utf-8")
+        csv_writer = csv.DictWriter(csv_file, fieldnames=CHECKPOINT_FIELDS)
+        if is_new:
+            csv_writer.writeheader()
+            csv_file.flush()
+
+    def on_batch(start: int, batch_responses: list[str]) -> None:
+        batch_examples = remaining[start : start + len(batch_responses)]
+        for ex, response in zip(batch_examples, batch_responses):
+            pred = extract_boxed(response)
+            prediction = EvalPrediction(
                 example_id=ex.example_id,
                 gold=ex.gold,
                 prediction=pred,
@@ -345,7 +392,37 @@ def run_math_eval(
                 response=response,
                 metadata=ex.metadata,
             )
-        )
+            predictions.append(prediction)
+            if csv_writer is not None:
+                csv_writer.writerow(
+                    {
+                        "example_id": prediction.example_id,
+                        "gold": prediction.gold,
+                        "prediction": prediction.prediction or "",
+                        "correct": prediction.correct,
+                        "level": ex.metadata.get("level", ""),
+                        "subject": ex.metadata.get("subject", ""),
+                        "response": prediction.response,
+                    }
+                )
+                csv_file.flush()
+
+    try:
+        if remaining:
+            generate_responses(
+                model,
+                tokenizer,
+                [ex.prompt for ex in remaining],
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                batch_size=batch_size,
+                desc="MATH-500",
+                on_batch=on_batch,
+            )
+    finally:
+        if csv_file is not None:
+            csv_file.close()
+
     return predictions
 
 
@@ -372,9 +449,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-new-tokens", type=int, default=4096)
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--limit", type=int, default=None)
+    p.add_argument("--shard", type=int, default=0,
+                   help="which shard of the dataset this job evaluates (0-indexed)")
+    p.add_argument("--num-shards", type=int, default=1,
+                   help="split the examples into N disjoint shards so they can run in parallel")
     p.add_argument("--levels", nargs="*", default=None, help="Difficulty levels, e.g. --levels 4 5")
     p.add_argument("--subjects", nargs="*", default=None)
     p.add_argument("--output", default=None)
+    p.add_argument(
+        "--checkpoint-csv",
+        default=None,
+        help="Per-example results are appended here as they're graded, so a "
+        "killed run (Slurm time limit, OOM, ...) doesn't lose progress -- "
+        "re-running with the same path resumes. Defaults to "
+        "'<output>.checkpoint.csv' when --output is given.",
+    )
     p.add_argument("--verbose", action="store_true")
     return p.parse_args()
 
@@ -384,7 +473,19 @@ def main() -> int:
     configure_logging(args.verbose)
 
     examples = build_math500_examples(args.limit, args.levels, args.subjects)
+    if args.num_shards > 1:
+        # Stride, not block: consecutive MATH-500 examples are correlated by
+        # subject/level, so a contiguous slice would give each shard a skewed
+        # difficulty mix and make per-shard numbers non-comparable. Striding
+        # keeps every shard distributionally close to the whole set.
+        total = len(examples)
+        examples = examples[args.shard::args.num_shards]
+        print(f"shard {args.shard}/{args.num_shards}: {len(examples)} of {total} examples")
     print(f"Loaded {len(examples)} MATH-500 examples")
+
+    checkpoint_csv = args.checkpoint_csv
+    if checkpoint_csv is None and args.output:
+        checkpoint_csv = str(Path(args.output).with_suffix(".checkpoint.csv"))
 
     model, tokenizer = load_model_and_tokenizer(
         args.model, dtype=args.dtype, device_map=args.device_map
@@ -396,6 +497,7 @@ def main() -> int:
         max_new_tokens=args.max_new_tokens,
         temperature=args.temperature,
         batch_size=args.batch_size,
+        checkpoint_csv=checkpoint_csv,
     )
 
     summary = summarize_predictions(predictions)

@@ -11,7 +11,7 @@
 # Baseline experiment: BF16 vs per-channel INT8 RTN on the MMLU-Pro math subset.
 #
 # Usage:
-#   sbatch scripts/run_int8_vs_bf16.sbatch [LIMIT] [BATCH_SIZE]
+#   sbatch scripts/experiments/run_int8_vs_bf16.sbatch [LIMIT] [BATCH_SIZE]
 # Defaults: LIMIT=200 math questions, BATCH_SIZE=8.
 
 set -euo pipefail
