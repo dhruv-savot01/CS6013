@@ -931,3 +931,119 @@ re-quantize (free, but re-quantization eats some of the gain), or drop to
 rank 8 and store the adapter at 8-bit (~30 MB = 0.3%, no re-quantization
 loss). The second is also what the sub-2-bit literature says is mandatory at
 the 10% tier, so it is worth building properly.
+
+---
+
+## Lossless compression from INT8 -- measured ceiling is 1.15x, so 20%/10% are impossible
+
+Question asked: since INT8 per-output-channel RTN is indistinguishable from
+bf16 here (0.8756 vs 0.8756 on MMLU-Pro math), can *lossless* coding on top of
+INT8 reach the 20% or 10% targets? That needs 2.5x and 5.0x respectively on
+the INT8 code stream.
+
+**Measured on this model's own weights** (symmetric per-output-channel absmax
+RTN, `round(W/s)` clamped to +/-127, s = max|W_row|/127 -- the exact scheme in
+`int8_rtn_submission/`), independently twice:
+
+| measurement | weights sampled | H0 bits/weight |
+| --- | ---: | ---: |
+| run A (embed, layers 0/15/31, MTP, all tensor types) | 1,071,022,080 | 6.9555 |
+| run B (embed, layers 1/10-13 mlp gate/down) | 848,035,840 | 6.9542 |
+
+Per-tensor H0 spans 6.21-7.14; the MLP tensors that dominate the parameter
+count sit at 6.88-7.13.
+
+```
+order-0 entropy bound        : 6.954 b/w  -> 1.150x  -> 43.46% of bf16
+order-1 (cond. on left nbr)  : 6.720 b/w  -> 1.191x   (gain 0.019 b/w)
+zlib -9                      : 1.173x
+lzma -6                      : 1.178x
+```
+
+**So the lossless ceiling from INT8 is ~1.15-1.19x, landing at ~42-43% of
+bf16 -- short of even the 40% tier, 2.1x short of 20%, and 4.2x short of 10%.**
+This is Shannon's source coding theorem, not an engineering gap: modern coders
+already reach within 0.02-0.05 bits of the bound.
+
+Sanity check from first principles: a per-channel scale gives every row the
+full +/-127 range, so codes are approximately a discretized Gaussian with
+sigma ~= 32, whose entropy is log2(32*sqrt(2*pi*e)) ~= 7.05 bits -- within 0.1
+bits of measurement.
+
+### Why the published "INT8 compresses 1.6-2.0x" numbers do not apply
+
+Mao et al. (arXiv:2403.01384) state the mechanism outright: *"Channel-wise
+quantized matrices have more information but are less compressible... resulting
+in a compression rate of only 1.1 to 1.2 times"*, and *"as accuracy improves,
+compressibility diminishes."* Their Table III, extra lossless ratio on INT8
+OPT weights (1.3b/6.7b/13b/30b):
+
+| coder | per-*tensor* (SmoothQuant) | per-*channel* (LLM.int8) |
+| --- | --- | --- |
+| Zstd | 2.22 / 1.78 / 1.66 / 1.69 | 1.30 / 1.20 / 1.18 / 1.11 |
+| FSE (rANS) | 2.11 / 1.77 / 1.66 / 1.68 | 1.31 / 1.20 / 1.18 / 1.11 |
+| Huffman | 2.15 / 1.76 / 1.66 / 1.69 | 1.30 / 1.20 / 1.18 / 1.11 |
+
+A per-tensor scale is set by the single largest outlier in the whole matrix, so
+a typical channel uses a sliver of the range and the histogram collapses toward
+zero -- compressible, but that is exactly the accuracy already refused. **The
+compressibility you would gain is the accuracy you gave up.** Our 1.15x sits
+inside their per-channel band, which also *shrinks* with model size.
+
+Caveats for citation: Mao et al.'s Table I row labels appear swapped relative
+to their own prose (cite Tables II/III). The ISCA'26 "int8 -> 4-5 bits" figure
+is verbatim but the paper never specifies its INT8 granularity; their sq8
+figure (1.1-1.3x) is the one that transfers. Same warning applies to their
+"int4 retains 0.6-1.0 bits" -- do **not** budget 4-6x entropy gains on the
+`rht_gptq_int4` codes; those measured H = 3.385 b/w here.
+
+### Why the lossless literature does not transfer at all
+
+DFloat11, ZipNN, Huff-LLM, Brevis and Unweight all compress the **bf16 exponent
+field and nothing else** (sign ~1.0 bit of 1, exponent ~2.6 of 8, mantissa ~7
+of 7 i.e. incompressible). That single field is the entire ~1.45x industry
+ceiling on float checkpoints. **An INT8 checkpoint has no exponent field** --
+that redundancy was already spent by quantizing. This is structural, not a gap
+in effort.
+
+### Structural redundancy beyond i.i.d. coding -- six routes, all dead
+
+Measured on layers 14/15/16 `mlp.{gate,down}_proj`, per-channel INT8:
+
+| route | measurement | gain |
+| --- | --- | --- |
+| order-1 context modeling | H 6.739 -> 6.720 given left neighbour | 0.019 b/w |
+| **cross-layer delta coding** | H(g15-g14)=7.573 vs H(g15)=7.077 | **negative, -0.5 b/w** |
+| row/tensor dedup | 4096/4096 rows unique | zero |
+| permutation canonicalization | log2(9216!) over 23.6M weights | 0.0046 b/w (exact ceiling) |
+| sparsity + RLE | P(code==0) = 1.29% | zero |
+| exact low-rank | full rank 2560/2560, sigma_min 584 of 12630 | none exists |
+
+The delta result is decisive: adjacent layers' quantized weights are
+statistically **independent**, so predicting one from the next enlarges the
+alphabet without reducing uncertainty. XOR/delta coding works between a
+fine-tune and its base model, not within one model.
+
+### Consequences for this project
+
+1. **Every remaining gain must be lossy.** Entropy coding is a ~15% multiplier
+   on whatever the quantizer produces, and it is already captured.
+2. **RHT is in direct tension with the entropy coder.** Randomized Hadamard
+   makes each block as close to i.i.d. Gaussian as possible -- precisely the
+   operation that *maximizes* code entropy for a fixed alphabet. This is the
+   same "Great Inversion" (arXiv:2608.25188) proved for grouped shared-scale
+   quantization vs allocation-flexible coding: they are opposed under
+   within-group majorization. Still unmeasured in this pipeline.
+3. **The honest version of "lossless + lossy" is joint RDO**, i.e. shape the
+   code histogram to be cheap *while* quantizing -- Float8@2bits / EntQuant
+   (ICML 2026, arXiv:2601.22787), which reaches 2.1 and 1.7 b/w data-free. Our
+   own RDO attempt (above) returned 0.009 bits -- but it ran **with rotation
+   on**, i.e. in exactly the flattened regime where RDO has nothing to work
+   with. That negative may be a property of RHT, not of RDO.
+4. **Direct evidence on this model family, and it is brutal.** Recover-LoRA
+   (arXiv:2606.04238) reports Qwen3-4B at INT2 g32 on gate/up projections only:
+   MMLU 68.3 -> 24.5, TinyGSM8k 56.3 -> **1.5**; LoRA + synthetic-data
+   distillation recovers GSM8K to 27.8. That is the closest published analogue
+   to the 10% tier at this model size, and it independently supports the GRPO
+   recovery arm: at aggressive rates, recovery training is the difference
+   between 1.5 and 27.8.
