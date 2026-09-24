@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import random
 import re
 import sys
 from collections import defaultdict
@@ -299,7 +300,30 @@ def build_math500_examples(
     limit: int | None = None,
     levels: list[str] | None = None,
     subjects: list[str] | None = None,
+    sample: int | None = None,
+    sample_seed: int = 0,
 ) -> list[EvalExample]:
+    """Build the evaluation set.
+
+    ``limit`` truncates to the first N examples. That is a *contiguous* slice,
+    and MATH-500 is ordered by subject and level, so a limited run is skewed
+    toward whatever subjects sort first -- fine for a smoke test, wrong for a
+    measurement.
+
+    ``sample`` instead draws N examples *stratified by difficulty level*: each
+    level contributes in proportion to its share of the full set (largest
+    remainder, so the quotas sum exactly to N). Per-level accuracy is the main
+    diagnostic for a compressed model -- it is what distinguishes "ran out of
+    precision on hard problems" from "generation is broken" -- so the level
+    breakdown must not carry sampling noise of its own, and every level must be
+    populated enough to read.
+
+    The picked indices are emitted grouped by level. Shards stride this list,
+    so each shard receives an even share of every level rather than a random
+    draw of the mix. The draw is deterministic given ``sample_seed``, so
+    separate arms (and a control subset later by ``example_id``) see exactly
+    the same problems.
+    """
     dataset = load_dataset(DATASET_ID, split="test")
 
     if levels:
@@ -310,6 +334,27 @@ def build_math500_examples(
         dataset = dataset.filter(lambda x: str(x["subject"]).lower() in allowed_s)
     if limit is not None:
         dataset = dataset.select(range(min(limit, len(dataset))))
+    if sample is not None and sample < len(dataset):
+        by_level: dict[str, list[int]] = defaultdict(list)
+        for i, lvl in enumerate(dataset["level"]):
+            by_level[str(lvl)].append(i)
+
+        # Proportional quotas, largest-remainder so they sum to exactly `sample`
+        # and no level is rounded out of existence.
+        total = len(dataset)
+        exact = {k: sample * len(v) / total for k, v in by_level.items()}
+        quota = {k: int(v) for k, v in exact.items()}
+        for k in sorted(by_level, key=lambda k: exact[k] - quota[k], reverse=True):
+            if sum(quota.values()) >= sample:
+                break
+            quota[k] += 1
+
+        rng = random.Random(sample_seed)
+        picked: list[int] = []
+        for lvl in sorted(by_level):
+            idxs = by_level[lvl]
+            picked.extend(sorted(rng.sample(idxs, min(quota[lvl], len(idxs)))))
+        dataset = dataset.select(picked)
 
     return [
         EvalExample(
@@ -448,7 +493,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--max-new-tokens", type=int, default=4096)
     p.add_argument("--temperature", type=float, default=0.0)
-    p.add_argument("--limit", type=int, default=None)
+    p.add_argument("--limit", type=int, default=None,
+                   help="take the FIRST N examples (contiguous; skewed by subject order)")
+    p.add_argument("--sample", type=int, default=None,
+                   help="draw N examples uniformly at random (deterministic under --sample-seed)")
+    p.add_argument("--sample-seed", type=int, default=0,
+                   help="seed for --sample; arms must share it to see the same problems")
     p.add_argument("--shard", type=int, default=0,
                    help="which shard of the dataset this job evaluates (0-indexed)")
     p.add_argument("--num-shards", type=int, default=1,
@@ -472,7 +522,10 @@ def main() -> int:
     args = parse_args()
     configure_logging(args.verbose)
 
-    examples = build_math500_examples(args.limit, args.levels, args.subjects)
+    examples = build_math500_examples(
+        args.limit, args.levels, args.subjects,
+        sample=args.sample, sample_seed=args.sample_seed,
+    )
     if args.num_shards > 1:
         # Stride, not block: consecutive MATH-500 examples are correlated by
         # subject/level, so a contiguous slice would give each shard a skewed
@@ -522,6 +575,8 @@ def main() -> int:
             predictions=predictions,
             extra={
                 "limit": args.limit,
+                "sample": args.sample,
+                "sample_seed": args.sample_seed,
                 "levels": args.levels,
                 "subjects": args.subjects,
                 "temperature": args.temperature,

@@ -840,3 +840,94 @@ plus recovery fine-tuning, both measured as real but neither a two-day build.
   flow to build on).
 - Track 2 angle: which of these map onto a plausible CUDA-speedup story
   (per-channel int8 dequant fuses into the GEMM epilogue; group-wise less so).
+
+---
+
+## GRPO recovery on the 16.9% build -- RL repairs generation, not arithmetic
+
+The 16.9% artifact (`attn3/mlp3/emb4/vision2`, RHT+GPTQ, entropy-coded; the
+only build so far that quantizes the vision tower, and so the only one under
+20% against the *full* 9.32 GB checkpoint rather than only the text tower)
+scores **0.2320 (116/500)** on MATH-500 with **parse_rate 0.600** (job 312491,
+26 h, fp16, 16384 max_new_tokens).
+
+The parse rate is the tell. Across builds it tracks accuracy almost perfectly:
+0.912 at bf16, 0.726 at attn4/mlp3, 0.600 here. The compressed model is not
+mainly getting the mathematics wrong -- it is failing to terminate and emit
+`\boxed{}` at all.
+
+GRPO was run against that artifact to test whether the damage is recoverable
+(job 312497, 3 h 45 m on one A40; TRL GRPO + LoRA r=32/alpha=64 on all
+attention and MLP projections, GSM8K-train, 2000 prompts, 300 steps, 4
+generations/prompt, lr 1e-5, beta 0.04, temperature 1.0, 640-token completion
+cap). Two earlier attempts died first: 312495 on a `GRPOConfig` signature
+change (`max_prompt_length` removed), 312496 in the backward pass.
+
+| steps | reward | correct | format | KL | entropy | mean len | clipped |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0-50 | 0.260 | 0.190 | 0.070 | 0.009 | 0.815 | 593.5 | 0.84 |
+| 50-100 | 0.312 | 0.250 | 0.062 | 0.014 | 0.741 | 595.0 | 0.82 |
+| 100-150 | 0.410 | 0.335 | 0.075 | 0.015 | 0.694 | 570.5 | 0.75 |
+| 150-200 | 0.486 | 0.390 | 0.096 | 0.022 | 0.672 | 513.8 | 0.57 |
+| 200-250 | 0.637 | 0.520 | 0.117 | 0.021 | 0.648 | 530.6 | 0.61 |
+| 250-300 | 0.525 | 0.405 | 0.120 | 0.029 | 0.687 | 539.0 | 0.67 |
+
+First 50 vs last 50 steps: reward +0.265 +/- 0.065 (**+4.1 sigma**), correctness
+reward +0.215 +/- 0.059 (**+3.6 sigma**), clipped_ratio -0.180 +/- 0.051
+(**-3.5 sigma**).
+
+**The clipped-ratio line is the mechanism.** At the start 84.5% of completions
+hit the 640-token cap without terminating; by the end 66.5% did. RL is not
+teaching the compressed model mathematics it has lost -- it is restoring
+control over *stopping*, which is exactly the capability the parse-rate
+collapse says quantization destroyed. That reframes recovery training for the
+low-bit tiers: the cheap win is not accuracy, it is format compliance.
+
+Caveat on these numbers: they are a training curve at temperature 1 over a
+moving policy, on GSM8K, which was also the training distribution and is much
+easier than MATH-500. They are not a held-out measurement.
+
+### Held-out check (running)
+
+MATH-500, **250 examples stratified by level** (proportional quotas by largest
+remainder, deterministic under `--sample-seed 0`), split into 3 stride-shards
+so each shard carries a balanced slice of every level:
+
+| level | full | share | sample | share | shard 0/1/2 |
+| --- | ---: | ---: | ---: | ---: | :--- |
+| 1 | 43 | 0.086 | 21 | 0.084 | 7/7/7 |
+| 2 | 90 | 0.180 | 45 | 0.180 | 15/15/15 |
+| 3 | 105 | 0.210 | 53 | 0.212 | 18/18/17 |
+| 4 | 128 | 0.256 | 64 | 0.256 | 21/21/22 |
+| 5 | 134 | 0.268 | 67 | 0.268 | 23/22/22 |
+
+Stratification matters here because per-level accuracy is the diagnostic that
+separates "out of precision on hard problems" from "generation is broken", so
+the level breakdown must not carry sampling noise of its own. `--limit 200`
+would have been contiguous, and MATH-500 is ordered by subject and level: it
+over-weights level 1 by 22% relative to the full set.
+
+The adapter was merged into the base weights (job 317661, 12 min) rather than
+loaded at eval time, so both arms traverse an identical code path and any
+difference is attributable to weights alone -- and merging is the form a
+submission would need anyway, since the adapter has to be folded in before
+re-quantization.
+
+**The control costs no GPU time:** the earlier full-500 run of the same
+artifact has a prediction for every example, so it subsets by `example_id` to
+exactly these 250 -- a paired comparison, same problems, same grader, same
+decode settings. Control on this subset: **0.2080 (52/250), parse 0.5960**.
+
+Jobs 317676-317678. Comparison via `scripts/compare_grpo_arms.py` (McNemar on
+discordant pairs -- a paired test is what this design earns, and it is far more
+sensitive than comparing two independent accuracies given the ~5-point
+run-to-run variance recorded above).
+
+### Size accounting if it works
+
+The LoRA is 243,848,336 B = 2.6% of the full checkpoint, which would take the
+16.9% build to ~19.1% -- inside 20%, but tight. Two ways out: merge and
+re-quantize (free, but re-quantization eats some of the gain), or drop to
+rank 8 and store the adapter at 8-bit (~30 MB = 0.3%, no re-quantization
+loss). The second is also what the sub-2-bit literature says is mandatory at
+the 10% tier, so it is worth building properly.

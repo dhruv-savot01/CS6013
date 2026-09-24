@@ -18,7 +18,7 @@ OUT="$HOME/cs6013_work/verify_w06_c40"
 rm -rf "$OUT"
 "$PY" decompress.py \
   --model_name Qwen/Qwen3.5-4B \
-  --checkpoint_path "$HOME/cs6013_work/submissions/compression_40/compressed.pt" \
+  --checkpoint_path "$HOME/cs6013_work/submissions/compression_40" \
   --output_path "$OUT"
 echo "=== decompressed contents ==="
 ls -la "$OUT"

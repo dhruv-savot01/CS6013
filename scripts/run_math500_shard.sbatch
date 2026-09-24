@@ -27,6 +27,13 @@ SHARD="${SHARD:?SHARD required}"
 NUM_SHARDS="${NUM_SHARDS:-3}"
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-16384}"
 BATCH_SIZE="${BATCH_SIZE:-8}"
+DTYPE="${DTYPE:-bfloat16}"
+# SAMPLE draws a random subset before sharding; arms sharing SAMPLE_SEED see
+# the same problems, so a control can be subset by example_id instead of rerun.
+SAMPLE="${SAMPLE:-}"
+SAMPLE_SEED="${SAMPLE_SEED:-0}"
+SAMPLE_ARGS=()
+[ -n "$SAMPLE" ] && SAMPLE_ARGS=(--sample "$SAMPLE" --sample-seed "$SAMPLE_SEED")
 
 WORK="$HOME/cs6013_work/queue"
 RESULTS="$HOME/CS6013/evaluation/results/queue"
@@ -52,8 +59,9 @@ START=$(date +%s)
 "$PY" evaluation/evaluate_math500.py \
   --model "$TARGET" \
   --shard "$SHARD" --num-shards "$NUM_SHARDS" \
+  "${SAMPLE_ARGS[@]}" \
   --batch-size "$BATCH_SIZE" \
   --max-new-tokens "$MAX_NEW_TOKENS" \
-  --dtype bfloat16 \
+  --dtype "$DTYPE" \
   --output "$RESULT"
 echo "=== shard done in $(( $(date +%s) - START ))s -> $RESULT ==="
