@@ -23,10 +23,10 @@ HF_OUT="$HOME/cs6013_work/nl/${TAG}_hf"
 mkdir -p "$OUT" logs
 echo "=== node: $(hostname) job=${SLURM_JOB_ID:-none} tag=$TAG bits a=${CS6013_BITS_ATTN:-6} m=${CS6013_BITS_MLP:-6} e=${CS6013_BITS_EMB:-8} rot=${CS6013_ROTATE:-0} ==="
 START=$(date +%s)
-( cd near_lossless_submission && "$PY" compress.py --model_name Qwen-3.5-4B --checkpoint_path "$CKPT" --output_path "$OUT" )
+( cd "${SUB_DIR:-near_lossless_submission}" && "$PY" compress.py --model_name Qwen-3.5-4B --checkpoint_path "$CKPT" --output_path "$OUT" )
 echo "=== compress done in $(( $(date +%s) - START ))s ==="
 "$PY" scripts/nl_size.py "$OUT/compressed.pt" | tee "$OUT/size.txt"
 rm -rf "$HF_OUT"
-( cd near_lossless_submission && "$PY" decompress.py --model_name Qwen-3.5-4B --checkpoint_path "$OUT" --output_path "$HF_OUT" )
+( cd "${SUB_DIR:-near_lossless_submission}" && "$PY" decompress.py --model_name Qwen-3.5-4B --checkpoint_path "$OUT" --output_path "$HF_OUT" )
 ls -la "$HF_OUT"
 echo "=== BUILD_OK $TAG ==="
