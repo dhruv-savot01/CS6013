@@ -140,7 +140,9 @@ def decompress_checkpoint(model_name: str, checkpoint_path: str, output_path: st
                 w = _rotate_inverse(w, name, rotation_seed, hadamard_block)
             restored[name] = w.to(orig.dtype)
         elif name in compressed:
-            restored[name] = compressed[name].to(orig.dtype)
+            # keep fp32 passthroughs (A_log, linear_attn norms) at fp32
+            t = compressed[name]
+            restored[name] = t if t.dtype == torch.float32 else t.to(orig.dtype)
         else:
             raise KeyError(f"Parameter '{name}' missing from compressed checkpoint")
 
@@ -156,6 +158,10 @@ def decompress_checkpoint(model_name: str, checkpoint_path: str, output_path: st
         raise RuntimeError(
             f"load_state_dict mismatch: missing={stray} unexpected={list(unexpected)}")
     model.tie_weights()
+    params = dict(model.named_parameters())
+    for name, t in restored.items():
+        if t.dtype == torch.float32 and name in params:
+            params[name].data = t.clone()
 
     model.save_pretrained(out_dir)
     AutoTokenizer.from_pretrained(str(ckpt_dir), trust_remote_code=True).save_pretrained(out_dir)

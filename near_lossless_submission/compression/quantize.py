@@ -279,6 +279,18 @@ def _tied_alias_keys(model: nn.Module, state_dict: dict) -> set[str]:
     return keys
 
 
+def _fp32_tensors(checkpoint_path: Path) -> dict[str, torch.Tensor]:
+    from safetensors import safe_open
+
+    out: dict[str, torch.Tensor] = {}
+    for f in sorted(checkpoint_path.glob("*.safetensors")):
+        with safe_open(str(f), "pt") as s:
+            for k in s.keys():
+                if s.get_slice(k).get_dtype() == "F32":
+                    out[k] = s.get_tensor(k)
+    return out
+
+
 def _copy_sidecars(checkpoint_path: Path, output_path: Path) -> None:
     for name in SIDECAR_GLOBS:
         src = checkpoint_path / name
@@ -427,9 +439,15 @@ def compress_checkpoint(model_name: str, checkpoint_path: str, output_path: str)
     # Everything else (vision tower, norms, biases, non-tied embeddings)
     # passes through untouched in bf16 -- it is not scored (Track 1 memory
     # accounting excludes visual.* params) and/or too small to matter.
+    # Tensors the base checkpoint stores in fp32 (linear_attn.A_log and
+    # linear_attn.norm.weight) were downcast when the model was loaded in
+    # bf16; pass them through from the safetensors files at full precision.
+    fp32_src = _fp32_tensors(ckpt_dir)
     for name, tensor in full_sd.items():
         if name not in meta and name not in tied:
-            compressed[name] = tensor.detach().cpu().contiguous()
+            src = fp32_src.get(name)
+            compressed[name] = (src if src is not None else tensor.detach().cpu()).contiguous()
+    print(f"[compress] kept {sum(n in compressed for n in fp32_src)} fp32 tensor(s) at fp32", flush=True)
 
     torch.save(
         {

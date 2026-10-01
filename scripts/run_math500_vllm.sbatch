@@ -13,7 +13,7 @@
 #   TAG  result name;  MODEL  HF id or restored model dir
 set -euo pipefail
 export PATH=/opt/slurm/bin:$PATH
-export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TOKENIZERS_PARALLELISM=false VLLM_NO_USAGE_STATS=1
+export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TOKENIZERS_PARALLELISM=false VLLM_NO_USAGE_STATS=1 VLLM_USE_FLASHINFER_SAMPLER=0
 cd "$HOME/CS6013"
 PY="$HOME/cs6013_work/vllm_venv/bin/python"
 TAG="${TAG:?TAG required}"

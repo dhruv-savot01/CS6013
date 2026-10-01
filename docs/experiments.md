@@ -1066,3 +1066,27 @@ re-normalizes every 128 weights to fill the grid, which flattens the code
 histogram (6-bit g128 codes ~5.8 b/w coded vs ~5.0 for per-row). Group
 scales cost entropy as well as their own 0.125 b/w. MATH-500 80-sample
 (stratified, seed 0) evals pending.
+
+### MATH-500 80-sample (stratified, seed 0), vLLM 0.30 greedy, 16384 max tokens
+
+| arm | % bf16 | acc | parse | lost vs bf16 | gained | McNemar p | >35k-char runs | wrong-but-answered |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bf16 | 100% | 0.8750 (70/80) | 0.925 | -- | -- | -- | 8 | 4 |
+| nlC a7m7e7 row | 38.28% | 0.8000 (64/80) | 0.913 | 8 | 2 | 0.109 | 17 | 4 |
+| nlA a6m6e8 g128 | 38.05% | 0.8125 (65/80) | 0.888 | 8 | 3 | 0.227 | 17 | 4 |
+
+Wrong-but-answered is identical (4) in all three arms: the quantized models
+do the maths no worse. The whole gap is runaway generations (8 -> 17 over 35k
+chars), some ending in the template's literal `\boxed{ANSWER}`. Both arms
+are inside 80-sample noise (p > 0.1) but point the same way.
+
+vLLM throughput: ~10 min per arm on one A40 (930 tok/s, 46x concurrency at an
+18k context) vs ~45 min for zero completed problems on the HF batch-20 path.
+
+**Pipeline bug found:** the base checkpoint stores 48 text tensors in fp32
+(`linear_attn.A_log`, `linear_attn.norm.weight`, 24 layers). Loading in bf16
+downcast them. A_log happens to be bf16-exact; the norm weights were off by up
+to 2.4e-3. Fixed in near_lossless_submission: fp32 tensors pass through from
+safetensors and are restored at fp32. Queued: a bf16 repeat (noise floor),
+nlB2 a8m7e6 row + fp32 fix (~39.2%), INT8-everywhere + fp32 fix (43.5%,
+over budget, as a reference).
