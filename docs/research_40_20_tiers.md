@@ -122,4 +122,31 @@ SVD-LLM V2 2503.12340; ASVD 2312.05821; Basis Sharing 2410.03765; ParetoQ
 2502.02631; EntQuant 2601.22787; GRPO 2402.03300; DAPO 2503.14476; RATIO
 2609.39801; QAOPD github.com/MingZwhy/QAOPD; Gated DeltaNet 4-bit 2609.04098;
 Marcellin & Fischer TCQ, IEEE T-Comm 1990; ResQ 2412.14363 (math-subspace
-mixed precision, user-proposed direction, measurement pending).
+mixed precision, user-proposed direction -- measured below).
+
+### Math-subspace mixed precision (ResQ-style, user-proposed) -- measured, loses
+
+Basis U from a math-calibration Hessian (MetaMathQA chat traces), scored on a
+held-out math Hessian; U stored at 8 bits, charged once per shared input
+(gate+up; q+k+v). Full tensors: L14 mlp.gate_proj, L15 self_attn.k_proj.
+Script `~/cs6013_work/research20/resq.py`, results `results/resq.jsonl`.
+
+| | gate | k_proj |
+| --- | ---: | ---: |
+| trace in top-32/64/128/256 eigvecs | 57/65/73/81% | 65/71/78/85% |
+| coding gain AM/GM | 13.96 (1.90 bits) | 18.12 (2.09 bits) |
+| (a) uniform ECSQ+GPTQ+RHT @3.2 b/w | **0.00420** | **0.00311** |
+| (b) top-32 at 8b + residual (3.07 b/w) | 0.00499 (+19%) | 0.00382 (+23%) |
+| (b) top-256 at 8b + residual | 0.01467 | 0.01222 |
+| (c) water-filling, full U charged | 0.0251 | 0.0452 |
+| (c) water-filling, U free (bound) | 0.00617 | 0.00445 |
+
+The math subspace is real and concentrated, but GPTQ/LDLQ already harvests that
+coding gain in the original basis. Storing W U_k at 8 bits starves the
+residual, and per-direction rounding in the eigenbasis is 1.4-1.5x worse than
+GPTQ error feedback even with U free. down_proj's U alone would cost ~29 b/w.
+Subspace overlap (k=32..256): math vs held-out math 0.68-0.53 (gate),
+0.73-0.56 (k); math vs generic text 0.31-0.28, 0.39-0.33. The math-specific
+structure is best exploited by **calibrating GPTQ on math (ideally the
+model's own thinking traces)**, not by storing a subspace (cf. +9.8 points
+for math calibration, arXiv:2504.04823).
