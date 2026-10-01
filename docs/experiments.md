@@ -1090,3 +1090,25 @@ to 2.4e-3. Fixed in near_lossless_submission: fp32 tensors pass through from
 safetensors and are restored at fp32. Queued: a bf16 repeat (noise floor),
 nlB2 a8m7e6 row + fp32 fix (~39.2%), INT8-everywhere + fp32 fix (43.5%,
 over budget, as a reference).
+
+### Graded-protocol evals (temperature 1, 32K tokens, thinking on; 80 problems x 4 samples)
+
+Per `updated_instructions.pdf` section 3.2. The greedy/16K runs above truncated 11/80
+bf16 thinking traces, so they overstated the quantization damage. Paired
+per-problem permutation test vs bf16 (`scripts/compare_vllm_arms.py`).
+
+| arm | % bf16 | acc (of 320) | delta vs bf16 | p | truncated |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bf16 | 100% | 0.8812 (282) | -- | -- | 27 |
+| INT8 everywhere, fp32 fix | 44.24% | 0.8812 (282) | +0.0 pts | 1.00 | 24 |
+| nlD a8m8e6 (emb cut only) | 42.64% | 0.9000 (288) | +1.9 pts | 0.18 | 23 |
+| nlD a8m7e8 (MLP cut only) | 41.01% | 0.8781 (281) | -0.3 pts | 1.00 | 31 |
+| nlB2 a8m7e6 (zlib) | 39.41% | 0.8531 (273) | -2.8 pts | 0.16 | 33 |
+
+INT8 is exactly bf16-level. Neither the MLP 8->7 cut nor the embedding 8->6
+cut measurably hurts on its own, which puts the B2 shortfall inside the
+roughly +-2-3 point sampling noise of this protocol.
+
+v2 (range-coded) builds at 8/7/7 per-row steps: E1 (GSM8K calibration) and E2
+(bf16 thinking-trace calibration, 480 MetaMathQA train traces, 1.30M tokens)
+are both 3,321,06x,xxx B = **39.48%** (6.317 b/w). Evals pending.
