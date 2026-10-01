@@ -58,3 +58,68 @@ scales/norms only); a merged LoRA leaves the grid.
 Recommended budget: emb INT4 ECSQ 3.51 b/w + attn QTIP 3-bit (4-bit for the
 8 full-attn layers) + MLP QTIP 3-bit -> ~3.18 b/w. Scalar fallback: emb 2,231
 + attn INT4 ECSQ 4,577 + MLP ECSQ 2.875 b/w 6,512 Mbit = 3.167 b/w.
+
+## 20% tier -- deep research round (2026-10-01, measured on real weights)
+
+Full scripts/data: `~/cs6013_work/research20/` (qlib.py, measure.py, lowrank.py,
+emb.py, sens.py, alloc.py; results/*.jsonl). Metric: output-weighted error
+hw = tr(E H E^T)/tr(W H W^T), held-out MetaMathQA Hessian, 512 rows/tensor
+from layers 0/3/14/15/30/31 (4096 tokens -- under-determined for down_proj).
+
+**Graded eval = temperature 1, 32K tokens, thinking on** (updated_instructions.pdf
+section 3.2). Our earlier greedy/16K runs truncated 11/80 bf16 thinking traces.
+
+hw relative to ECSQ+GPTQ at 3.0 b/w (geomean, 12 tensors):
+
+| method | all-in b/w | hw ratio | equiv bits |
+| --- | ---: | ---: | ---: |
+| INT3 g128 RTN, correct grid | 3.125 | 3.89 | 2.02 |
+| INT3 g128 GPTQ, correct grid | 3.125 | 1.68 | 2.63 |
+| INT3 g128 GPTQ+RHT, correct grid | 3.125 | 1.31 | 2.81 |
+| INT3 GPTQ+RHT amax/3 bug (current code) | 3.125 (2.37 coded) | 2.71 | 2.28 |
+| ECSQ+GPTQ | 3.00 | 1.00 | 3.00 |
+| **ECSQ+GPTQ+RHT** | 3.00 | **0.87** | **3.10** |
+| 4-D VQ + RHT (GPTVQ-like) | 3.034 | 0.97 | 3.02 |
+| E8 two-stage (QuIP#-like) | 3.005 | 1.21 | 2.87 |
+| **trellis 12-bit state + RHT (QTIP-like)** | 3.04 | **0.72** | **3.24** |
+
+RHT helps at matched entropy for out_proj/o_proj/down_proj (hw -13..-43%).
+
+Sensitivity (KL per 100M params, one group at ~2.49 b/w, 1024 math tokens):
+lin-attn a/b gates 0.043 (3.9M params), full-attn k/v 0.039, full-attn o
+0.016, layers 0-1 0.0138 (mid/last 0.0065), lin-attn out 0.0134, L31
+full-attn 0.0104, full-attn q 0.0054, lin-attn qkv 0.0052, MLP down 0.0051,
+MLP gate/up 0.0045, lin-attn z 0.0040, embedding as lm_head 0.0034, as input
+0.0010.
+
+Embedding: GPTQ-ECSQ with lm_head Hessian+I at 3.07 b/w gives KL 0.0039 (vs
+INT4 g128 at 4.125 b/w, 0.0085). Only 19,818/248,320 tokens occur in 28.8M
+math tokens; frequency-aware (seen rows 3.06, rest ~1.7) gives 1.79 b/w with KL
+0.0132. Do NOT hard-prune vocab (bf16 picks an "unseen" token top-1 at 23/4096
+positions).
+
+**Low-rank (user-requested route): measured, loses.** There is no low-rank
+structure (90% of plain energy needs 1550-1700 of 2560). Pure whitened low-rank
+at 3.2 b/w is 10-60x worse hw than ECSQ+GPTQ (gate 0.042 vs 0.0043; q 0.015 vs
+0.0015; down 0.119 vs 0.017). Quant+low-rank hybrids (LQER/QERA, CALDERA/
+LQ-LoRA) lose to spending the same bits on the quantizer. Embedding low-rank
+is catastrophic (KL 4-5). Low-rank is worth it only as an int8 r16 recovery
+LoRA (~0.06 b/w; dense restore = Q + L R).
+
+Recommended recipe (3.166 b/w): ECSQ (step = alpha x row RMS) + GPTQ + RHT,
+rANS coding, per-row fp16 steps, calibration on bf16 thinking traces in the
+chat template, A_log/linear_attn.norm in fp32. Budget: emb 2.2 (freq-aware),
+MLP gate/up 3.10, down 3.20, lin-attn qkv 3.20, z 3.00, a/b 8, out 3.85,
+full-attn q 3.25, k/v 4.6, o 4.0, layers 0-1 +0.5, int8 r16 LoRA 0.06.
+Stages: (1) base build, go if >= 52/80 and KL <= 0.6x arm D; (2) embedding
+split ablation; (3) distillation of the LoRA (5-10k bf16 thinking traces,
+fwd KL + on-policy reverse KL, lr 2e-5 -> 3e-6); (4) GRPO from distill
+checkpoint with overlong/termination rewards; (5) optional trellis on MLP.
+Expected MATH-500 [extrapolated]: 0.58-0.66 base, 0.62-0.70 after distill.
+
+Extra citations: QERA 2410.06040; LQ-LoRA 2311.12023; LoftQ 2310.08659;
+SVD-LLM V2 2503.12340; ASVD 2312.05821; Basis Sharing 2410.03765; ParetoQ
+2502.02631; EntQuant 2601.22787; GRPO 2402.03300; DAPO 2503.14476; RATIO
+2609.39801; QAOPD github.com/MingZwhy/QAOPD; Gated DeltaNet 4-bit 2609.04098;
+Marcellin & Fischer TCQ, IEEE T-Comm 1990; ResQ 2412.14363 (math-subspace
+mixed precision, user-proposed direction, measurement pending).

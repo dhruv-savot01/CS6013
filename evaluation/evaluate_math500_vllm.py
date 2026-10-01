@@ -8,9 +8,12 @@ sit idle; on one A40 a full MATH-500 arm took ~26 h. vLLM receives every prompt
 at once and refills freed KV-cache slots immediately, which keeps the GPU
 saturated for the whole run.
 
-Greedy decoding in vLLM is not bit-identical to HF greedy, so compare arms only
-against a bf16 control produced by *this* script with the same
-``--sample``/``--sample-seed``.
+Defaults match the graded evaluation (updated_instructions.pdf, section 3.2):
+temperature 1, 32K tokens, thinking mode enabled (the Qwen3.5 chat template's
+default). At temperature 1 a single pass over 80 problems is too noisy to
+resolve 1-3 problem differences, so each problem is sampled ``--n-samples``
+times and accuracy is the mean over all samples. Compare arms only against a
+bf16 control produced by *this* script with the same sampling settings.
 
 Usage
 -----
@@ -42,8 +45,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tokenizer", default=None, help="defaults to --model")
     p.add_argument("--sample", type=int, default=80)
     p.add_argument("--sample-seed", type=int, default=0)
-    p.add_argument("--max-new-tokens", type=int, default=16384)
-    p.add_argument("--max-model-len", type=int, default=18432)
+    p.add_argument("--max-new-tokens", type=int, default=32768)
+    p.add_argument("--max-model-len", type=int, default=33792)
+    p.add_argument("--temperature", type=float, default=1.0)
+    p.add_argument("--top-p", type=float, default=1.0)
+    p.add_argument("--n-samples", type=int, default=4)
+    p.add_argument("--seed", type=int, default=0)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.92)
     p.add_argument("--max-num-seqs", type=int, default=256)
     p.add_argument("--output", required=True)
@@ -67,7 +74,9 @@ def main() -> int:
         limit_mm_per_prompt={"image": 0, "video": 0},
         trust_remote_code=True,
     )
-    params = SamplingParams(temperature=0.0, max_tokens=args.max_new_tokens)
+    params = SamplingParams(
+        temperature=args.temperature, top_p=args.top_p, max_tokens=args.max_new_tokens,
+        n=args.n_samples, seed=args.seed)
     conversations = [[{"role": "user", "content": ex.prompt}] for ex in examples]
 
     start = time.time()
@@ -76,25 +85,28 @@ def main() -> int:
 
     predictions = []
     n_tokens = 0
+    truncated = 0
     for ex, out in zip(examples, outputs):
-        response = out.outputs[0].text
-        n_tokens += len(out.outputs[0].token_ids)
-        pred = extract_boxed(response)
-        predictions.append(EvalPrediction(
-            example_id=ex.example_id,
-            gold=ex.gold,
-            prediction=pred,
-            correct=answers_equivalent(pred, ex.gold),
-            response=response,
-            metadata=ex.metadata,
-        ))
+        for k, comp in enumerate(out.outputs):
+            response = comp.text
+            n_tokens += len(comp.token_ids)
+            truncated += comp.finish_reason == "length"
+            pred = extract_boxed(response)
+            predictions.append(EvalPrediction(
+                example_id=f"{ex.example_id}#{k}",
+                gold=ex.gold,
+                prediction=pred,
+                correct=answers_equivalent(pred, ex.gold),
+                response=response,
+                metadata={**ex.metadata, "finish_reason": comp.finish_reason},
+            ))
 
     summary = summarize_predictions(predictions)
     by_level = grouped_accuracy(predictions, "level")
     print(
         f"MATH-500 accuracy: {summary['accuracy']:.4f} "
         f"({summary['num_correct']}/{summary['num_examples']}), "
-        f"parse_rate={summary['parse_rate']:.4f} | {elapsed:.0f}s, "
+        f"parse_rate={summary['parse_rate']:.4f} truncated={truncated} | {elapsed:.0f}s, "
         f"{n_tokens / elapsed:.0f} tok/s"
     )
     for level, stats in by_level.items():
@@ -112,7 +124,11 @@ def main() -> int:
             "engine": "vllm",
             "sample": args.sample,
             "sample_seed": args.sample_seed,
-            "temperature": 0.0,
+            "temperature": args.temperature,
+            "top_p": args.top_p,
+            "n_samples": args.n_samples,
+            "seed": args.seed,
+            "truncated": truncated,
             "max_new_tokens": args.max_new_tokens,
             "elapsed_s": elapsed,
             "generated_tokens": n_tokens,

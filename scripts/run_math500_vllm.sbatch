@@ -5,7 +5,7 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
-#SBATCH --time=08:00:00
+#SBATCH --time=12:00:00
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.out
 #
@@ -20,7 +20,7 @@ TAG="${TAG:?TAG required}"
 MODEL="${MODEL:-Qwen/Qwen3.5-4B}"
 SAMPLE="${SAMPLE:-80}"
 SAMPLE_SEED="${SAMPLE_SEED:-0}"
-RESULT="evaluation/results/vllm/math500_${TAG}_n${SAMPLE}s${SAMPLE_SEED}.json"
+RESULT="evaluation/results/vllm/math500_${TAG}_n${SAMPLE}s${SAMPLE_SEED}_t1x4.json"
 mkdir -p evaluation/results/vllm logs
 echo "=== node: $(hostname) job=${SLURM_JOB_ID:-none} tag=$TAG model=$MODEL ==="
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv || true
