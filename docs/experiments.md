@@ -1112,3 +1112,20 @@ roughly +-2-3 point sampling noise of this protocol.
 v2 (range-coded) builds at 8/7/7 per-row steps: E1 (GSM8K calibration) and E2
 (bf16 thinking-trace calibration, 480 MetaMathQA train traces, 1.30M tokens)
 are both 3,321,06x,xxx B = **39.48%** (6.317 b/w). Evals pending.
+
+**v2 results (graded protocol, seed-0 sample):**
+
+| arm | % bf16 | calibration | acc (of 320) | delta | p | truncated | L1 / L2 / L3 / L4 / L5 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| bf16 | 100% | -- | 0.8812 (282) | -- | -- | 27 | .893 / 1.00 / .926 / .857 / .786 |
+| nlE1 v2 8/7/7 | 39.48% | GSM8K | 0.8750 (280) | -0.6 pts | 0.86 | 28 | .857 / 1.00 / .926 / .857 / .774 |
+| **nlE2 v2 8/7/7** | **39.48%** | **bf16 thinking traces** | **0.8906 (285)** | **+0.9 pts** | 0.64 | 27 | .964 / 1.00 / .941 / .869 / .774 |
+
+**nlE2 reaches bf16 accuracy at 39.48% of the bf16 text tower.** Recipe:
+- GPTQ, no rotation, one fp16 step per output row;
+- codes in [-qmax, qmax] with attention 127, MLP 63, embedding 63 (RTN);
+- static per-tensor range coding;
+- `A_log` and `linear_attn.norm` kept in fp32;
+- GPTQ calibrated on 128x2048 tokens of bf16 thinking traces for MetaMathQA train questions.
+
+E2 was picked from several arms, so there is selection bias. Confirmation runs on a fresh stratified sample (seed 1) are queued for bf16 and E2.
