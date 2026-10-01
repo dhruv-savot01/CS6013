@@ -1145,3 +1145,21 @@ Packaged as `24B4238/Week07/Compression_40/Submission01`.
 folder):** 3,321,067,504 B (39.48%), byte-identical to nlE2. Graded protocol,
 seed 0: **0.8906** (285/320) vs bf16 0.8812, delta +0.9 pts, p=0.71, truncated
 22 vs 27. By level: L1 .893, L2 1.000, L3 .912, L4 .869, L5 .821.
+
+## 2026-10-02 -- 20% tier stage 1: ECSQ + GPTQ + RHT (ecsq_submission)
+
+`~/cs6013_work/nl/e20_s1_ecsq_rht`: **19.75% of bf16 (3.160 b/w)**. Recipe:
+- sensitivity-allocated rates (MLP 3.0/3.0/3.1, lin-attn qkv 3.1, z 3.0, a/b 8, out 3.75, full-attn q 3.25, k/v 4.5, o 4.0, layers 0-1 +0.5, embedding 3.0 RTN-ECSQ);
+- thinking-trace calibration.
+
+| arm | % bf16 | acc (of 320) | delta | parse | truncated | L1 / L2 / L3 / L4 / L5 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| bf16 | 100% | 0.8812 | -- | 0.928 | 27 | .893 / 1.00 / .926 / .857 / .786 |
+| e20 stage 1 | 19.75% | **0.2437** | -63.8 pts (p<0.001) | 0.391 | 69 | .607 / .482 / .250 / .155 / .048 |
+
+**Failure mode: repetition loops, not truncation alone.**
+- 195/320 answers have no `\boxed{}`. Only 69 of those hit 32K; 141 stopped without an answer, median 29k chars, and only 24 of them closed `</think>`.
+- The traces reason coherently, then lock into a repeated line ("Wait, the label ($x$ is at (4.5,3)." x N).
+- 47 answers were wrong-but-boxed (bf16: ~11).
+
+This is the low-bit reasoning failure in arXiv:2606.02011, and the case recovery training targets. Next: KL distillation of an int8 r16 LoRA on bf16 thinking traces (scripts/distill_lora.py; traces generating).
