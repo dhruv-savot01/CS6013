@@ -1140,3 +1140,8 @@ E2 was picked from several arms, so there is selection bias. Confirmation runs o
 Pooled over both samples (640 sampled answers each): bf16 0.8781, nlE2 0.8828.
 The 40% tier is at bf16 accuracy and was not selected on these problems.
 Packaged as `24B4238/Week07/Compression_40/Submission01`.
+
+**Frozen package check (Week07 Compression_40 Submission01, rebuilt from its own
+folder):** 3,321,067,504 B (39.48%), byte-identical to nlE2. Graded protocol,
+seed 0: **0.8906** (285/320) vs bf16 0.8812, delta +0.9 pts, p=0.71, truncated
+22 vs 27. By level: L1 .893, L2 1.000, L3 .912, L4 .869, L5 .821.
