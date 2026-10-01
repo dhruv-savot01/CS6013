@@ -15,7 +15,7 @@ TEXT_PARAMS = BF16_TEXT_BYTES // 2
 payload = torch.load(sys.argv[1], map_location="cpu", weights_only=False)
 sd = payload["state_dict"]
 text = sum(v.numel() * v.element_size() for k, v in sd.items() if "visual" not in k)
-codes = sum(v.numel() for k, v in sd.items() if k.endswith(".__q"))
+codes = sum(v.numel() * v.element_size() for k, v in sd.items() if k.endswith(".__q"))
 scales = sum(v.numel() * v.element_size() for k, v in sd.items() if k.endswith(".__scale"))
 print(f"bits={payload.get('bits')} rotation={payload.get('rotation')} group={payload.get('group_size')}")
 print(f"codes={codes:,}B scales={scales:,}B other={text - codes - scales:,}B")
