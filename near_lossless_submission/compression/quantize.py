@@ -1,55 +1,64 @@
-"""Near-lossless GPTQ at 6-8 bits with entropy-coded codes (40% tier).
+"""Near-lossless GPTQ at 7-8 bits with range-coded codes (40% tier).
 
 Recipe (defaults; each overridable by env var for ablations):
-    attention projections -> CS6013_BITS_ATTN (6) bit GPTQ, group 128
-    MLP projections       -> CS6013_BITS_MLP  (6) bit GPTQ, group 128
-    tied embedding        -> CS6013_BITS_EMB  (8) bit RTN,  group 128
+    attention projections -> GPTQ, qmax CS6013_QMAX_ATTN (127, "8 bit")
+    MLP projections       -> GPTQ, qmax CS6013_QMAX_MLP  (63,  "7 bit")
+    tied embedding        -> RTN,  qmax CS6013_QMAX_EMB  (63,  "7 bit")
+    scales                -> one fp16 step per output row (CS6013_GROUP)
     rotation              -> off (CS6013_ROTATE=1 turns RHT on)
-    all codes             -> deflate-compressed after packing (lossless)
+    codes                 -> one per byte, static range coding per tensor
+    fp32 tensors          -> linear_attn.A_log / linear_attn.norm kept fp32
 
-Why no rotation: RHT makes each weight block close to i.i.d. Gaussian, which
-*maximizes* code entropy for a given alphabet, so it fights the entropy coder.
-At 6+ bits the outlier problem RHT solves for INT4 is already small.
+Why no rotation: RHT makes weight blocks close to i.i.d. Gaussian, which
+*maximizes* code entropy for a given step, so it fights the entropy coder.
 
-Codes wider than 4 bits are stored one per byte; deflate then prices the
-byte alphabet by its actual histogram, so storage tracks code entropy rather
-than the nominal width.
+Why qmax and not a bit width: once codes are entropy-coded the rate is set by
+the step size (about log2(qmax) + const bits), so any integer qmax <= 127
+gives a usable rate between the power-of-two widths.
 
-References: Frantar et al., GPTQ (arXiv:2210.17323); Tseng et al., QuIP#
-(arXiv:2402.04396) for the RHT path.
+References: Frantar et al., GPTQ (arXiv:2210.17323); Gish & Pierce,
+"Asymptotically efficient quantizing" (IEEE T-IT 1968) for uniform step +
+entropy coding; constriction range coder (github.com/bamler-lab/constriction).
 """
 
 from __future__ import annotations
 
 import gc
 import os
-import zlib
 from pathlib import Path
 
 import torch
 import torch.nn as nn
 from transformers import AutoModelForImageTextToText
 
+from . import rangecode
 from .calibration import load_calibration
 
-BITS_ATTN = int(os.environ.get("CS6013_BITS_ATTN", 6))
-BITS_MLP = int(os.environ.get("CS6013_BITS_MLP", 6))
-BITS_EMB = int(os.environ.get("CS6013_BITS_EMB", 8))
+BITS_ATTN = int(os.environ.get("CS6013_BITS_ATTN", 8))
+BITS_MLP = int(os.environ.get("CS6013_BITS_MLP", 7))
+BITS_EMB = int(os.environ.get("CS6013_BITS_EMB", 7))
+# The grid is symmetric, codes in [-qmax, qmax] with step = row amax / qmax.
+# With entropy coding the rate follows log2(qmax), not a power-of-two width,
+# so qmax may be any integer <= 127 (e.g. 90 ~ "7.5 bits").
+QMAX_ATTN = int(os.environ.get("CS6013_QMAX_ATTN", 2 ** (BITS_ATTN - 1) - 1))
+QMAX_MLP = int(os.environ.get("CS6013_QMAX_MLP", 2 ** (BITS_MLP - 1) - 1))
+QMAX_EMB = int(os.environ.get("CS6013_QMAX_EMB", 2 ** (BITS_EMB - 1) - 1))
 USE_ENTROPY = True
 USE_ROTATION = os.environ.get("CS6013_ROTATE", "0") != "0"
 
 HADAMARD_BLOCK = 128
-GROUP_SIZE = int(os.environ.get("CS6013_GROUP", 128))
+# group >= in_features means one step per output row (1 << 20 exceeds every dim)
+GROUP_SIZE = int(os.environ.get("CS6013_GROUP", 1 << 20))
 NSAMPLES = 128
 SEQLEN = 2048
 
 ROTATION_SEED = 0x5EED
 PERCDAMP = 0.01
 GPTQ_BLOCKSIZE = 128
-ZLIB_LEVEL = 9
 
 PACKED_SUFFIX = ".__q"
 SCALE_SUFFIX = ".__scale"
+HIST_SUFFIX = ".__hist"
 EMB_KEY = "model.language_model.embed_tokens.weight"
 
 # Config/tokenizer sidecar files copied verbatim so decompress.py can rebuild
@@ -66,13 +75,12 @@ SIDECAR_GLOBS = (
 )
 
 
-def _qrange(bits: int) -> tuple[int, int, float]:
-    qmax = 2 ** (bits - 1) - 1
-    return -(2 ** (bits - 1)), qmax, float(qmax)
+def _qrange(qmax: int) -> tuple[int, int, float]:
+    return -qmax, qmax, float(qmax)
 
 
-def _bits_for(name: str) -> int:
-    return BITS_MLP if ".mlp." in name else BITS_ATTN
+def _qmax_for(name: str) -> int:
+    return QMAX_MLP if ".mlp." in name else QMAX_ATTN
 
 
 # ---------------------------------------------------------------------------
@@ -150,29 +158,17 @@ def _rotate_hessian(h: torch.Tensor, name: str) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
-def _pack_codes(q: torch.Tensor, bits: int) -> torch.Tensor:
-    """<=4-bit codes go two per byte; wider codes one per byte."""
-    qmin, _, _ = _qrange(bits)
-    out_dim, in_dim = q.shape
-    u = (q.to(torch.int16) - qmin).to(torch.uint8)
-    if bits > 4:
-        return u.contiguous()
-    if in_dim % 2 == 1:
-        u = torch.cat([u, torch.zeros(out_dim, 1, dtype=torch.uint8, device=u.device)], dim=1)
-    return (u[:, 0::2] | (u[:, 1::2] << 4)).contiguous()
+def _pack_codes(q: torch.Tensor, qmax: int) -> torch.Tensor:
+    """Codes in [-qmax, qmax] -> uint8 with a fixed +128 offset, one per byte.
+    The range coder prices the byte alphabet by its histogram, so packing
+    narrower codes more densely would gain nothing."""
+    _ = qmax
+    return (q.to(torch.int16) + 128).to(torch.uint8).contiguous()
 
 
-def _encode(packed: torch.Tensor) -> torch.Tensor:
-    if not USE_ENTROPY:
-        return packed
-    raw = packed.contiguous().cpu().numpy().tobytes()
-    comp = zlib.compress(raw, ZLIB_LEVEL)
-    return torch.frombuffer(bytearray(comp), dtype=torch.uint8).clone()
-
-
-def _quantize_rtn(w: torch.Tensor, name: str, group: int, bits: int):
+def _quantize_rtn(w: torch.Tensor, name: str, group: int, qmax: int):
     """Rotate + group-wise RTN. Used for the embedding, which has no Hessian."""
-    qmin, qmax, sdiv = _qrange(bits)
+    qmin, qmax, sdiv = _qrange(qmax)
     out_dim, in_dim = w.shape
     x = _rotate(w, name, inverse=False) if USE_ROTATION else w
     g = group if in_dim % group == 0 else in_dim
@@ -188,10 +184,10 @@ def _quantize_rtn(w: torch.Tensor, name: str, group: int, bits: int):
 
 
 def _gptq_quantize(
-    w: torch.Tensor, h: torch.Tensor, group: int, bits: int
+    w: torch.Tensor, h: torch.Tensor, group: int, qmax: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Hessian-aware quantization of one layer (GPTQ/LDLQ)."""
-    qmin, qmax, sdiv = _qrange(bits)
+    qmin, qmax, sdiv = _qrange(qmax)
     out_dim, in_dim = w.shape
     w = w.clone()
     g = group if in_dim % group == 0 else in_dim
@@ -246,7 +242,7 @@ def _gptq_quantize(
         if i2 < in_dim:
             w[:, i2:] -= err1 @ hinv[i1:i2, i2:]
 
-    return _pack_codes(q_out.cpu(), bits), scales.to(torch.float16).cpu()
+    return _pack_codes(q_out.cpu(), qmax), scales.to(torch.float16).cpu()
 
 
 # ---------------------------------------------------------------------------
@@ -388,7 +384,7 @@ def compress_checkpoint(model_name: str, checkpoint_path: str, output_path: str)
 
         for lname, mod in linears.items():
             full = f"model.language_model.layers.{li}.{lname}.weight"
-            bits = _bits_for(full)
+            qmax = _qmax_for(full)
             w = mod.weight.detach().to(torch.float32)
             h = hessians[lname] / max(counts[lname], 1)
 
@@ -396,15 +392,15 @@ def compress_checkpoint(model_name: str, checkpoint_path: str, output_path: str)
                 w = _rotate(w, full, inverse=False)
                 h = _rotate_hessian(h, full)
 
-            packed, scale = _gptq_quantize(w, h, GROUP_SIZE, bits)
-            compressed[full + PACKED_SUFFIX] = _encode(packed)
+            packed, scale = _gptq_quantize(w, h, GROUP_SIZE, qmax)
+            compressed[full + PACKED_SUFFIX], compressed[full + HIST_SUFFIX] = rangecode.encode(packed)
             compressed[full + SCALE_SUFFIX] = scale
-            meta[full] = (tuple(mod.weight.shape), bits, tuple(packed.shape))
+            meta[full] = (tuple(mod.weight.shape), qmax, tuple(packed.shape))
 
             # write the quantized weight back so later blocks calibrate
             # against the activations the compressed model will actually
             # produce
-            deq = _dequantize_codes(packed, scale, tuple(mod.weight.shape), GROUP_SIZE, bits)
+            deq = _dequantize_codes(packed, scale, tuple(mod.weight.shape), GROUP_SIZE, qmax)
             if USE_ROTATION:
                 deq = _rotate(deq.to(device), full, inverse=True)
             mod.weight.data = deq.to(device=device, dtype=torch.bfloat16)
@@ -427,14 +423,14 @@ def compress_checkpoint(model_name: str, checkpoint_path: str, output_path: str)
     full_sd = model.state_dict()
     tied = _tied_alias_keys(model, full_sd)
 
-    if BITS_EMB and EMB_KEY in full_sd and EMB_KEY not in meta:
+    if QMAX_EMB and EMB_KEY in full_sd and EMB_KEY not in meta:
         emb = full_sd[EMB_KEY].detach().to(torch.float32)
-        q, scale = _quantize_rtn(emb, EMB_KEY, GROUP_SIZE, BITS_EMB)
-        packed = _pack_codes(q, BITS_EMB)
-        compressed[EMB_KEY + PACKED_SUFFIX] = _encode(packed)
+        q, scale = _quantize_rtn(emb, EMB_KEY, GROUP_SIZE, QMAX_EMB)
+        packed = _pack_codes(q, QMAX_EMB)
+        compressed[EMB_KEY + PACKED_SUFFIX], compressed[EMB_KEY + HIST_SUFFIX] = rangecode.encode(packed)
         compressed[EMB_KEY + SCALE_SUFFIX] = scale
-        meta[EMB_KEY] = (tuple(emb.shape), BITS_EMB, tuple(packed.shape))
-        print(f"[compress] embedding {tuple(emb.shape)} -> {BITS_EMB} bits", flush=True)
+        meta[EMB_KEY] = (tuple(emb.shape), QMAX_EMB, tuple(packed.shape))
+        print(f"[compress] embedding {tuple(emb.shape)} -> qmax {QMAX_EMB}", flush=True)
 
     # Everything else (vision tower, norms, biases, non-tied embeddings)
     # passes through untouched in bf16 -- it is not scored (Track 1 memory
@@ -451,14 +447,15 @@ def compress_checkpoint(model_name: str, checkpoint_path: str, output_path: str)
 
     torch.save(
         {
-            "format": "near_lossless_v1",
+            "format": "near_lossless_v2",
             "model_name": model_name,
             "rotation": USE_ROTATION,
             "hadamard_block": HADAMARD_BLOCK,
             "group_size": GROUP_SIZE,
             "rotation_seed": ROTATION_SEED,
             "entropy_coded": USE_ENTROPY,
-            "bits": {"attn": BITS_ATTN, "mlp": BITS_MLP, "emb": BITS_EMB},
+            "qmax": {"attn": QMAX_ATTN, "mlp": QMAX_MLP, "emb": QMAX_EMB},
+            "coder": "range_v1",
             "meta": meta,
             "tied_aliases": sorted(tied),
             "state_dict": compressed,
@@ -468,9 +465,9 @@ def compress_checkpoint(model_name: str, checkpoint_path: str, output_path: str)
     _copy_sidecars(ckpt_dir, out_dir)
 
     n_q = sum(s[0][0] * s[0][1] for s in meta.values())
-    coded = sum(v.numel() for k, v in compressed.items() if k.endswith(PACKED_SUFFIX))
+    coded = sum(v.numel() * v.element_size() for k, v in compressed.items() if k.endswith(PACKED_SUFFIX))
     print(
-        f"[compress] attn={BITS_ATTN}b mlp={BITS_MLP}b emb={BITS_EMB}b "
+        f"[compress] qmax attn={QMAX_ATTN} mlp={QMAX_MLP} emb={QMAX_EMB} "
         f"entropy={'on' if USE_ENTROPY else 'off'} | quantized {len(meta)} tensors "
         f"({n_q:,} params -> {coded * 8 / max(n_q, 1):.3f} coded bits/weight), "
         f"skipped {len(tied)} tied alias(es)"
@@ -486,17 +483,11 @@ def compress_checkpoint(model_name: str, checkpoint_path: str, output_path: str)
 # will actually produce). Defined here so compression/ has no dependency on
 # decompression/.
 def _dequantize_codes(
-    packed: torch.Tensor, scale: torch.Tensor, shape: tuple[int, int], group: int, bits: int
+    packed: torch.Tensor, scale: torch.Tensor, shape: tuple[int, int], group: int, qmax: int
 ) -> torch.Tensor:
-    qmin, _, _ = _qrange(bits)
+    _ = qmax
     out_dim, in_dim = shape
-    if bits > 4:
-        u = packed.to(torch.int16)
-    else:
-        lo = (packed & 0x0F).to(torch.int16)
-        hi = (packed >> 4).to(torch.int16)
-        u = torch.stack([lo, hi], dim=2).reshape(out_dim, -1)[:, :in_dim]
-    q = (u + qmin).to(device=scale.device, dtype=torch.float32)
+    q = (packed.to(torch.int16) - 128).to(device=scale.device, dtype=torch.float32)
     g = group if in_dim % group == 0 else in_dim
     q = q.reshape(out_dim, in_dim // g, g)
     return (q * scale.to(torch.float32).unsqueeze(-1)).reshape(out_dim, in_dim)

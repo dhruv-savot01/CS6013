@@ -1,13 +1,14 @@
 [project]
 name = "cs6013-near-lossless-submission"
 version = "0.1.0"
-description = "CS6013 compression submission: near-lossless GPTQ (attn=6b, mlp=6b, emb=8b, no rotation), entropy-coded."
+description = "CS6013 compression submission: near-lossless GPTQ (attn 8b / mlp 7b / emb 7b steps, no rotation), range-coded."
 requires-python = "==3.12.*"
 dependencies = [
     "torch==2.10.0",
     "transformers==5.15.0",
     "accelerate==1.14.0",
     "datasets==5.0.1",
+    "constriction==0.5.0",
 ]
 
 [build-system]

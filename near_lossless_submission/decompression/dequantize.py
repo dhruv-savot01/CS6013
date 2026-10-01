@@ -9,19 +9,16 @@ identification only and is not used to fetch anything.
 
 from __future__ import annotations
 
-import zlib
 from pathlib import Path
 
 import torch
 from transformers import AutoConfig, AutoModelForImageTextToText, AutoTokenizer
 
+from . import rangecode
+
 PACKED_SUFFIX = ".__q"
 SCALE_SUFFIX = ".__scale"
-
-
-def _qrange(bits: int) -> tuple[int, int, float]:
-    qmax = 2 ** (bits - 1) - 1
-    return -(2 ** (bits - 1)), qmax, float(qmax)
+HIST_SUFFIX = ".__hist"
 
 
 def _largest_pow2_divisor(n: int, cap: int) -> int:
@@ -74,29 +71,12 @@ def _rotate_inverse(w: torch.Tensor, name: str, rotation_seed: int, hadamard_blo
     return w * d_u * d_v
 
 
-def _unpack_codes(packed: torch.Tensor, shape: tuple[int, int], bits: int) -> torch.Tensor:
-    qmin, _, _ = _qrange(bits)
-    out_dim, in_dim = shape
-    if bits > 4:
-        return (packed.to(torch.int16) + qmin).to(torch.float32)
-    lo = (packed & 0x0F).to(torch.int16)
-    hi = (packed >> 4).to(torch.int16)
-    u = torch.stack([lo, hi], dim=2).reshape(out_dim, -1)[:, :in_dim]
-    return (u + qmin).to(torch.float32)
-
-
-def _decode(blob: torch.Tensor, shape: tuple[int, ...], use_entropy: bool) -> torch.Tensor:
-    if not use_entropy:
-        return blob
-    raw = zlib.decompress(bytes(blob.cpu().numpy().tobytes()))
-    return torch.frombuffer(bytearray(raw), dtype=torch.uint8).clone().reshape(shape)
-
-
 def _dequantize_codes(
-    packed: torch.Tensor, scale: torch.Tensor, shape: tuple[int, int], group: int, bits: int
+    packed: torch.Tensor, scale: torch.Tensor, shape: tuple[int, int], group: int
 ) -> torch.Tensor:
+    """uint8 codes (offset +128) times per-group fp16 steps."""
     out_dim, in_dim = shape
-    q = _unpack_codes(packed, shape, bits)
+    q = (packed.to(torch.int16) - 128).to(torch.float32).reshape(out_dim, in_dim)
     g = group if in_dim % group == 0 else in_dim
     q = q.reshape(out_dim, in_dim // g, g)
     return (q * scale.to(torch.float32).unsqueeze(-1)).reshape(out_dim, in_dim)
@@ -110,7 +90,7 @@ def decompress_checkpoint(model_name: str, checkpoint_path: str, output_path: st
     out_dir.mkdir(parents=True, exist_ok=True)
 
     payload = torch.load(ckpt_dir / "compressed.pt", map_location="cpu", weights_only=False)
-    if payload.get("format") not in ("near_lossless_v1", "mixed_entropy_v1"):
+    if payload.get("format") != "near_lossless_v2":
         raise ValueError(f"Unexpected checkpoint format: {payload.get('format')!r}")
 
     compressed = payload["state_dict"]
@@ -119,7 +99,6 @@ def decompress_checkpoint(model_name: str, checkpoint_path: str, output_path: st
     rotated = payload["rotation"]
     hadamard_block = payload["hadamard_block"]
     rotation_seed = payload["rotation_seed"]
-    use_entropy = payload.get("entropy_coded", True)
     tied = set(payload.get("tied_aliases", ()))
 
     # Rebuild the architecture from the local config only -- no Hub access.
@@ -133,9 +112,10 @@ def decompress_checkpoint(model_name: str, checkpoint_path: str, output_path: st
         if name in tied:
             continue  # rebuilt by tie_weights() below
         if name in meta:
-            shape, bits, packed_shape = meta[name]
-            packed = _decode(compressed[name + PACKED_SUFFIX], packed_shape, use_entropy)
-            w = _dequantize_codes(packed, compressed[name + SCALE_SUFFIX], shape, group, bits)
+            shape, _qmax, _packed_shape = meta[name]
+            packed = rangecode.decode(compressed[name + PACKED_SUFFIX],
+                                      compressed[name + HIST_SUFFIX], shape[0] * shape[1])
+            w = _dequantize_codes(packed, compressed[name + SCALE_SUFFIX], shape, group)
             if rotated:
                 w = _rotate_inverse(w, name, rotation_seed, hadamard_block)
             restored[name] = w.to(orig.dtype)

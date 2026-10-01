@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 from transformers import AutoTokenizer
 
@@ -14,6 +16,18 @@ def load_calibration(
     """Tokenize GSM8K (math-domain, disjoint from the eval benchmark) into
     ``[nsamples, seqlen]`` input ids. ``checkpoint_path`` is a local base-model
     checkpoint directory; the tokenizer is loaded from it (no network)."""
+    trace_file = os.environ.get("CS6013_CALIB_FILE")
+    if trace_file:
+        # Pre-tokenized bf16 thinking traces on math *training* questions,
+        # rendered with the chat template (scripts/gen_calib_traces.py).
+        ids = torch.load(trace_file)["ids"].to(torch.long)
+        need = nsamples * seqlen
+        if ids.numel() < need:
+            ids = ids.repeat(need // ids.numel() + 1)
+        ids = ids[:need].reshape(nsamples, seqlen)
+        print(f"[calib] thinking traces {trace_file}: {nsamples} x {seqlen} tokens", flush=True)
+        return ids
+
     from datasets import load_dataset
 
     tokenizer = AutoTokenizer.from_pretrained(checkpoint_path, trust_remote_code=True)
