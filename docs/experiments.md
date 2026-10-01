@@ -1129,3 +1129,14 @@ are both 3,321,06x,xxx B = **39.48%** (6.317 b/w). Evals pending.
 - GPTQ calibrated on 128x2048 tokens of bf16 thinking traces for MetaMathQA train questions.
 
 E2 was picked from several arms, so there is selection bias. Confirmation runs on a fresh stratified sample (seed 1) are queued for bf16 and E2.
+
+**Confirmation on a fresh sample (seed 1; 68 of 80 problems not in seed 0):**
+
+| arm | acc (of 320) | delta | p | truncated | L1 / L2 / L3 / L4 / L5 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bf16 | 0.8750 (280) | -- | -- | 26 | 1.00 / .804 / .926 / .929 / .786 |
+| nlE2 (39.48%) | 0.8750 (280) | +0.0 pts | 1.00 | 30 | 1.00 / .839 / .912 / .905 / .798 |
+
+Pooled over both samples (640 sampled answers each): bf16 0.8781, nlE2 0.8828.
+The 40% tier is at bf16 accuracy and was not selected on these problems.
+Packaged as `24B4238/Week07/Compression_40/Submission01`.
