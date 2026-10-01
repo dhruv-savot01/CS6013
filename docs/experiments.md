@@ -1047,3 +1047,22 @@ fine-tune and its base model, not within one model.
    to the 10% tier at this model size, and it independently supports the GRPO
    recovery arm: at aggressive rates, recovery training is the difference
    between 1.5 and 27.8.
+
+## 2026-10-01 -- Near-lossless 40% tier: entropy-coded 6-8 bit GPTQ, no RHT
+
+`near_lossless_submission/` (fork of Week06 Compression_40; codes >4 bits
+stored one per byte then deflated; RHT off; bit widths via env vars).
+Calibration GSM8K 128x2048. Sizes from `scripts/nl_size.py` (text tower only,
+vs 8,411,502,592 B bf16):
+
+| arm | attn/mlp/emb bits | scales | text bytes | % bf16 | b/w |
+| --- | --- | --- | ---: | ---: | ---: |
+| nlB | 8/7/7 | per-row | 3,374,775,641 | 40.12% (over) | 6.419 |
+| nlC | 7/7/7 | per-row | 3,219,507,752 | 38.28% | 6.124 |
+| nlA | 6/6/8 | g128 fp16 | 3,200,342,674 | 38.05% | 6.088 |
+
+nlA came in ~4 points above the research estimate: per-group absmax
+re-normalizes every 128 weights to fill the grid, which flattens the code
+histogram (6-bit g128 codes ~5.8 b/w coded vs ~5.0 for per-row). Group
+scales cost entropy as well as their own 0.125 b/w. MATH-500 80-sample
+(stratified, seed 0) evals pending.

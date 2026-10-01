@@ -1,0 +1,27 @@
+[project]
+name = "cs6013-near-lossless-submission"
+version = "0.1.0"
+description = "CS6013 compression submission: near-lossless GPTQ (attn=6b, mlp=6b, emb=8b, no rotation), entropy-coded."
+requires-python = "==3.12.*"
+dependencies = [
+    "torch==2.10.0",
+    "transformers==5.15.0",
+    "accelerate==1.14.0",
+    "datasets==5.0.1",
+]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.uv]
+package = false
+index-strategy = "unsafe-best-match"
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu126" }]

@@ -1,0 +1,165 @@
+"""Reconstruct the dense bf16 checkpoint from the compressed payload.
+
+Runs entirely from local files (``--checkpoint_path``): the model
+architecture is rebuilt from the ``config.json`` shipped inside the
+compressed checkpoint directory, never by name from the Hugging Face Hub, so
+this works with no network access. ``--model_name`` is accepted for
+identification only and is not used to fetch anything.
+"""
+
+from __future__ import annotations
+
+import zlib
+from pathlib import Path
+
+import torch
+from transformers import AutoConfig, AutoModelForImageTextToText, AutoTokenizer
+
+PACKED_SUFFIX = ".__q"
+SCALE_SUFFIX = ".__scale"
+
+
+def _qrange(bits: int) -> tuple[int, int, float]:
+    qmax = 2 ** (bits - 1) - 1
+    return -(2 ** (bits - 1)), qmax, float(qmax)
+
+
+def _largest_pow2_divisor(n: int, cap: int) -> int:
+    b = 1
+    while b * 2 <= cap and n % (b * 2) == 0:
+        b *= 2
+    return b
+
+
+def _fwht_lastdim(x: torch.Tensor, block: int) -> torch.Tensor:
+    if block < 2:
+        return x
+    shape = x.shape
+    y = x.reshape(-1, block).clone()
+    h = 1
+    while h < block:
+        y = y.view(-1, block // (2 * h), 2, h)
+        a = y[:, :, 0, :].clone()
+        b = y[:, :, 1, :].clone()
+        y[:, :, 0, :] = a + b
+        y[:, :, 1, :] = a - b
+        y = y.view(-1, block)
+        h *= 2
+    return (y * (block**-0.5)).reshape(shape)
+
+
+def _signs(n: int, seed: int, device, dtype) -> torch.Tensor:
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    bits = torch.randint(0, 2, (n,), generator=g, dtype=torch.int8)
+    return (bits.to(dtype) * 2 - 1).to(device)
+
+
+def _tensor_seeds(name: str, rotation_seed: int) -> tuple[int, int]:
+    acc = 0
+    for ch in name.encode("utf-8"):
+        acc = (acc * 131 + ch) & 0xFFFFFFFF
+    return (rotation_seed ^ acc) & 0x7FFFFFFF, (rotation_seed ^ acc ^ 0xA5A5A5) & 0x7FFFFFFF
+
+
+def _rotate_inverse(w: torch.Tensor, name: str, rotation_seed: int, hadamard_block: int) -> torch.Tensor:
+    out_dim, in_dim = w.shape
+    b_out = _largest_pow2_divisor(out_dim, hadamard_block)
+    b_in = _largest_pow2_divisor(in_dim, hadamard_block)
+    s_out, s_in = _tensor_seeds(name, rotation_seed)
+    d_u = _signs(out_dim, s_out, w.device, w.dtype).unsqueeze(1)
+    d_v = _signs(in_dim, s_in, w.device, w.dtype).unsqueeze(0)
+
+    w = _fwht_lastdim(w, b_in)
+    w = _fwht_lastdim(w.t().contiguous(), b_out).t().contiguous()
+    return w * d_u * d_v
+
+
+def _unpack_codes(packed: torch.Tensor, shape: tuple[int, int], bits: int) -> torch.Tensor:
+    qmin, _, _ = _qrange(bits)
+    out_dim, in_dim = shape
+    if bits > 4:
+        return (packed.to(torch.int16) + qmin).to(torch.float32)
+    lo = (packed & 0x0F).to(torch.int16)
+    hi = (packed >> 4).to(torch.int16)
+    u = torch.stack([lo, hi], dim=2).reshape(out_dim, -1)[:, :in_dim]
+    return (u + qmin).to(torch.float32)
+
+
+def _decode(blob: torch.Tensor, shape: tuple[int, ...], use_entropy: bool) -> torch.Tensor:
+    if not use_entropy:
+        return blob
+    raw = zlib.decompress(bytes(blob.cpu().numpy().tobytes()))
+    return torch.frombuffer(bytearray(raw), dtype=torch.uint8).clone().reshape(shape)
+
+
+def _dequantize_codes(
+    packed: torch.Tensor, scale: torch.Tensor, shape: tuple[int, int], group: int, bits: int
+) -> torch.Tensor:
+    out_dim, in_dim = shape
+    q = _unpack_codes(packed, shape, bits)
+    g = group if in_dim % group == 0 else in_dim
+    q = q.reshape(out_dim, in_dim // g, g)
+    return (q * scale.to(torch.float32).unsqueeze(-1)).reshape(out_dim, in_dim)
+
+
+def decompress_checkpoint(model_name: str, checkpoint_path: str, output_path: str) -> None:
+    _ = model_name  # identification only; never used to fetch anything
+
+    ckpt_dir = Path(checkpoint_path)
+    out_dir = Path(output_path)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    payload = torch.load(ckpt_dir / "compressed.pt", map_location="cpu", weights_only=False)
+    if payload.get("format") not in ("near_lossless_v1", "mixed_entropy_v1"):
+        raise ValueError(f"Unexpected checkpoint format: {payload.get('format')!r}")
+
+    compressed = payload["state_dict"]
+    meta = payload["meta"]
+    group = payload["group_size"]
+    rotated = payload["rotation"]
+    hadamard_block = payload["hadamard_block"]
+    rotation_seed = payload["rotation_seed"]
+    use_entropy = payload.get("entropy_coded", True)
+    tied = set(payload.get("tied_aliases", ()))
+
+    # Rebuild the architecture from the local config only -- no Hub access.
+    config = AutoConfig.from_pretrained(str(ckpt_dir), trust_remote_code=True)
+    model = AutoModelForImageTextToText.from_config(config, trust_remote_code=True)
+    model = model.to(torch.bfloat16)
+    original = model.state_dict()
+
+    restored: dict[str, torch.Tensor] = {}
+    for name, orig in original.items():
+        if name in tied:
+            continue  # rebuilt by tie_weights() below
+        if name in meta:
+            shape, bits, packed_shape = meta[name]
+            packed = _decode(compressed[name + PACKED_SUFFIX], packed_shape, use_entropy)
+            w = _dequantize_codes(packed, compressed[name + SCALE_SUFFIX], shape, group, bits)
+            if rotated:
+                w = _rotate_inverse(w, name, rotation_seed, hadamard_block)
+            restored[name] = w.to(orig.dtype)
+        elif name in compressed:
+            restored[name] = compressed[name].to(orig.dtype)
+        else:
+            raise KeyError(f"Parameter '{name}' missing from compressed checkpoint")
+
+        if restored[name].shape != orig.shape:
+            raise ValueError(
+                f"Shape mismatch for '{name}': restored "
+                f"{tuple(restored[name].shape)} vs original {tuple(orig.shape)}"
+            )
+
+    missing, unexpected = model.load_state_dict(restored, strict=False)
+    stray = [k for k in missing if k not in tied]
+    if stray or unexpected:
+        raise RuntimeError(
+            f"load_state_dict mismatch: missing={stray} unexpected={list(unexpected)}")
+    model.tie_weights()
+
+    model.save_pretrained(out_dir)
+    AutoTokenizer.from_pretrained(str(ckpt_dir), trust_remote_code=True).save_pretrained(out_dir)
+
+    del model, original, restored, compressed
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
