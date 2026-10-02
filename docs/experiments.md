@@ -1181,3 +1181,9 @@ Teacher data: 5,395 finished bf16 thinking traces on MetaMathQA train questions 
 | **e20 + r8 distill, step 60** | **19.97%** | **0.8406** | **-4.1** | 0.063 | 28 | 32 | .857 / 1.00 / .926 / .869 / .631 |
 
 Sixty steps (~1,000 traces) of distillation remove the repetition loops. The remaining gap is concentrated in level 5.
+
+| e20 + r8 distill, step 160 | 19.97% | 0.8375 | -4.4 | 0.044 | 28 | 38 | .786 / 1.00 / .926 / .845 / .667 |
+
+Steps 60 and 160 are statistically identical, and KL plateaus at ~0.022 after step 160. The rank-8 adapter is saturated, so the remaining gap comes from the base quantizer. The run was stopped at step ~225; the checkpoint is in ~/cs6013_work/distill/r8/state.pt.
+
+Next: free budget with a frequency-aware embedding (math-seen rows ~3.1 b/w, others ~1.7; measured 1.79 b/w, KL 0.0132) and spend it on MLP and linear-attn rates. Then re-distill; 60-100 steps suffice.
