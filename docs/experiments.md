@@ -1163,3 +1163,21 @@ seed 0: **0.8906** (285/320) vs bf16 0.8812, delta +0.9 pts, p=0.71, truncated
 - 47 answers were wrong-but-boxed (bf16: ~11).
 
 This is the low-bit reasoning failure in arXiv:2606.02011, and the case recovery training targets. Next: KL distillation of an int8 r16 LoRA on bf16 thinking traces (scripts/distill_lora.py; traces generating).
+
+### 20% tier stage 3: KL distillation of an int8 rank-8 LoRA (scripts/distill_lora.py)
+
+Teacher data: 5,395 finished bf16 thinking traces on MetaMathQA train questions (12.4M tokens; 605 unfinished dropped).
+- Student: frozen e20 stage-1 weights + rank-8 LoRA on all 248 decoder linears.
+- Loss: forward KL(teacher || student) on response tokens, 6K-token windows.
+- Optimizer: lr 2e-4, cosine schedule, accum 16, 356 tok/s on one A40.
+- Storage: the adapter is int8 with per-row fp16 scales, **0.0352 b/w**, so the total is 3.195 b/w = **19.97%**.
+- Rank 16 (0.066 b/w) would have exceeded the 3.20 budget on this base.
+- KL/token: 0.129 at step 1, 0.089 at 10, 0.041 at 40, 0.021 at 160.
+
+| arm | % bf16 | acc (of 320) | delta | p | no-box | truncated | L1 / L2 / L3 / L4 / L5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| bf16 | 100% | 0.8812 | -- | -- | -- | 27 | .893 / 1.00 / .926 / .857 / .786 |
+| e20 stage 1 | 19.75% | 0.2437 | -63.8 | <.001 | 195 | 69 | .607 / .482 / .250 / .155 / .048 |
+| **e20 + r8 distill, step 60** | **19.97%** | **0.8406** | **-4.1** | 0.063 | 28 | 32 | .857 / 1.00 / .926 / .869 / .631 |
+
+Sixty steps (~1,000 traces) of distillation remove the repetition loops. The remaining gap is concentrated in level 5.
