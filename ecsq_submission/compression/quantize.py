@@ -462,7 +462,11 @@ def compress_checkpoint(model_name: str, checkpoint_path: str, output_path: str)
                 h = _rotate_hessian(h, full)
 
             rate = _rate_for(full)
-            row_step = _solve_row_step(w, rate)
+            # An 8-bit entropy target is unreachable inside the +-127 clamp: the
+            # alpha bisection collapses to its floor and clips the row to
+            # +-0.127 RMS (measured relerr 0.94 on linear_attn.in_proj_a/b, the
+            # most sensitive tensors). Use plain per-row absmax INT8 there.
+            row_step = None if rate >= 8.0 else _solve_row_step(w, rate)
             packed, scale = _gptq_quantize(w, h, GROUP_SIZE, qmax, row_step=row_step)
             compressed[full + PACKED_SUFFIX], compressed[full + HIST_SUFFIX] = rangecode.encode(packed)
             compressed[full + SCALE_SUFFIX] = scale
