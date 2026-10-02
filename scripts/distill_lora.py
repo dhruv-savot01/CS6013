@@ -144,9 +144,13 @@ def main() -> None:
         opt, lambda s: min(1.0, (s + 1) / 20) * 0.5 * (1 + math.cos(math.pi * min(s, total_steps) / total_steps)))
 
     state_path = out / "state.pt"
+    # Resuming is only safe onto the same student; refuse a stale state from another base.
+    student_tag = str(Path(args.student).resolve())
     step, seen = 0, 0
     if state_path.exists():
         st = torch.load(state_path, map_location=dev)
+        if st.get("student") not in (None, student_tag):
+            raise SystemExit(f"{state_path} was trained on {st['student']}, not {student_tag}; use a new --out")
         for k, m in loras.items():
             m.lora_A.data.copy_(st["lora"][k]["A"])
             m.lora_B.data.copy_(st["lora"][k]["B"])
@@ -195,7 +199,7 @@ def main() -> None:
         if step % args.save_every == 0 or step == total_steps:
             torch.save({"lora": {k: {"A": m.lora_A.detach(), "B": m.lora_B.detach()} for k, m in loras.items()},
                         "opt": opt.state_dict(), "sched": sched.state_dict(), "step": step, "seen": seen,
-                        "rank": args.rank, "alpha": args.alpha}, state_path)
+                        "rank": args.rank, "alpha": args.alpha, "student": student_tag}, state_path)
             print(f"[distill] saved step {step}", flush=True)
     print("[distill] DONE", flush=True)
 
