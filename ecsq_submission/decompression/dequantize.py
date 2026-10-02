@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import torch
 from transformers import AutoConfig, AutoModelForImageTextToText, AutoTokenizer
 
@@ -100,6 +101,7 @@ def decompress_checkpoint(model_name: str, checkpoint_path: str, output_path: st
     hadamard_block = payload["hadamard_block"]
     rotation_seed = payload["rotation_seed"]
     tied = set(payload.get("tied_aliases", ()))
+    unrotated = set(payload.get("unrotated", ()))
 
     # Rebuild the architecture from the local config only -- no Hub access.
     config = AutoConfig.from_pretrained(str(ckpt_dir), trust_remote_code=True)
@@ -113,10 +115,21 @@ def decompress_checkpoint(model_name: str, checkpoint_path: str, output_path: st
             continue  # rebuilt by tie_weights() below
         if name in meta:
             shape, _qmax, _packed_shape = meta[name]
-            packed = rangecode.decode(compressed[name + PACKED_SUFFIX],
-                                      compressed[name + HIST_SUFFIX], shape[0] * shape[1])
+            if name + ".__rowmask" in compressed:
+                # frequency-aware embedding: two row classes, coded separately
+                seen = torch.from_numpy(np.unpackbits(
+                    compressed[name + ".__rowmask"].numpy())[:shape[0]].astype(bool))
+                n_seen = int(seen.sum())
+                packed = torch.empty(shape, dtype=torch.uint8)
+                packed[seen] = rangecode.decode(compressed[name + PACKED_SUFFIX], compressed[name + HIST_SUFFIX],
+                                                n_seen * shape[1]).reshape(n_seen, shape[1])
+                packed[~seen] = rangecode.decode(compressed[name + ".__q2"], compressed[name + ".__hist2"],
+                                                 (shape[0] - n_seen) * shape[1]).reshape(-1, shape[1])
+            else:
+                packed = rangecode.decode(compressed[name + PACKED_SUFFIX],
+                                          compressed[name + HIST_SUFFIX], shape[0] * shape[1])
             w = _dequantize_codes(packed, compressed[name + SCALE_SUFFIX], shape, group)
-            if rotated:
+            if rotated and name not in unrotated:
                 w = _rotate_inverse(w, name, rotation_seed, hadamard_block)
             restored[name] = w.to(orig.dtype)
         elif name in compressed:

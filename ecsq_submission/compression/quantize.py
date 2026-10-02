@@ -24,6 +24,7 @@ import gc
 import os
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 from transformers import AutoModelForImageTextToText
@@ -83,11 +84,12 @@ def _qmax_for(name: str) -> int:
 # Target order-0 entropy (bits/weight) per tensor type.
 RATE_SCALE = float(os.environ.get("CS6013_RATE_SCALE", 1.0))
 RATES = {
-    "mlp.gate_proj": 3.0,
-    "mlp.up_proj": 3.0,
-    "mlp.down_proj": 3.1,
-    "linear_attn.in_proj_qkv": 3.1,
-    "linear_attn.in_proj_z": 3.0,
+    # rev 2: +0.25 MLP, +0.2 lin-attn qkv/z, paid for by the freq-aware embedding
+    "mlp.gate_proj": 3.25,
+    "mlp.up_proj": 3.25,
+    "mlp.down_proj": 3.35,
+    "linear_attn.in_proj_qkv": 3.3,
+    "linear_attn.in_proj_z": 3.2,
     "linear_attn.in_proj_a": 8.0,
     "linear_attn.in_proj_b": 8.0,
     "linear_attn.out_proj": 3.75,
@@ -97,6 +99,9 @@ RATES = {
     "self_attn.o_proj": 4.0,
 }
 RATE_EMB = float(os.environ.get("CS6013_RATE_EMB", 3.0))
+# frequency-aware embedding (used when compression/emb_seen_mask.bin exists)
+RATE_EMB_HI = float(os.environ.get("CS6013_RATE_EMB_HI", 3.1))
+RATE_EMB_LO = float(os.environ.get("CS6013_RATE_EMB_LO", 1.7))
 EARLY_LAYERS = (0, 1)
 EARLY_BOOST = 0.5
 
@@ -489,15 +494,40 @@ def compress_checkpoint(model_name: str, checkpoint_path: str, output_path: str)
     full_sd = model.state_dict()
     tied = _tied_alias_keys(model, full_sd)
 
+    unrotated: list[str] = []
+    mask_file = Path(__file__).with_name("emb_seen_mask.bin")
     if QMAX_EMB and EMB_KEY in full_sd and EMB_KEY not in meta:
         emb = full_sd[EMB_KEY].detach().to(torch.float32)
-        q, scale = _quantize_rtn(emb.to(device), EMB_KEY, GROUP_SIZE, 127)
-        q, scale = q.cpu(), scale.cpu()
-        packed = _pack_codes(q, 127)
-        compressed[EMB_KEY + PACKED_SUFFIX], compressed[EMB_KEY + HIST_SUFFIX] = rangecode.encode(packed)
-        compressed[EMB_KEY + SCALE_SUFFIX] = scale
-        meta[EMB_KEY] = (tuple(emb.shape), QMAX_EMB, tuple(packed.shape))
-        print(f"[compress] embedding {tuple(emb.shape)} -> ECSQ {_rate_for(EMB_KEY):.2f} b/w target", flush=True)
+        if mask_file.is_file() and RATE_EMB_LO > 0:
+            # Frequency-aware embedding: rows of tokens that occur in math
+            # text (incl. the model's own thinking traces and all special
+            # tokens) get RATE_EMB_HI, all other rows RATE_EMB_LO. No rotation:
+            # RHT mixes rows in blocks of 128 and would blend the two classes.
+            # The two classes are range-coded as separate streams.
+            V = emb.shape[0]
+            seen = torch.from_numpy(np.unpackbits(np.fromfile(mask_file, dtype=np.uint8))[:V].astype(bool))
+            e = emb.to(device)
+            step = torch.empty(V, device=device)
+            step[seen.to(device)] = _solve_row_step(e[seen.to(device)], RATE_EMB_HI * RATE_SCALE)
+            step[~seen.to(device)] = _solve_row_step(e[~seen.to(device)], RATE_EMB_LO * RATE_SCALE)
+            q = torch.round(e / step[:, None]).clamp(-127, 127).to(torch.int8).cpu()
+            packed = _pack_codes(q, 127)
+            compressed[EMB_KEY + PACKED_SUFFIX], compressed[EMB_KEY + HIST_SUFFIX] = rangecode.encode(packed[seen])
+            compressed[EMB_KEY + ".__q2"], compressed[EMB_KEY + ".__hist2"] = rangecode.encode(packed[~seen])
+            compressed[EMB_KEY + ".__rowmask"] = torch.from_numpy(np.fromfile(mask_file, dtype=np.uint8))
+            compressed[EMB_KEY + SCALE_SUFFIX] = step.to(torch.float16).cpu().reshape(V, 1)
+            meta[EMB_KEY] = (tuple(emb.shape), 127, tuple(packed.shape))
+            unrotated.append(EMB_KEY)
+            print(f"[compress] embedding {tuple(emb.shape)} -> freq-aware ECSQ: {int(seen.sum())} seen rows at "
+                  f"{RATE_EMB_HI:.2f}, {int((~seen).sum())} at {RATE_EMB_LO:.2f} b/w targets", flush=True)
+        else:
+            q, scale = _quantize_rtn(emb.to(device), EMB_KEY, GROUP_SIZE, 127)
+            q, scale = q.cpu(), scale.cpu()
+            packed = _pack_codes(q, 127)
+            compressed[EMB_KEY + PACKED_SUFFIX], compressed[EMB_KEY + HIST_SUFFIX] = rangecode.encode(packed)
+            compressed[EMB_KEY + SCALE_SUFFIX] = scale
+            meta[EMB_KEY] = (tuple(emb.shape), QMAX_EMB, tuple(packed.shape))
+            print(f"[compress] embedding {tuple(emb.shape)} -> ECSQ {_rate_for(EMB_KEY):.2f} b/w target", flush=True)
 
     # Everything else (vision tower, norms, biases, non-tied embeddings)
     # passes through untouched in bf16 -- it is not scored (Track 1 memory
@@ -522,10 +552,11 @@ def compress_checkpoint(model_name: str, checkpoint_path: str, output_path: str)
             "group_size": GROUP_SIZE,
             "rotation_seed": ROTATION_SEED,
             "entropy_coded": USE_ENTROPY,
-            "rates": {**RATES, "emb": RATE_EMB, "scale": RATE_SCALE},
+            "rates": {**RATES, "emb": RATE_EMB, "emb_hi": RATE_EMB_HI, "emb_lo": RATE_EMB_LO, "scale": RATE_SCALE},
             "coder": "range_v1",
             "meta": meta,
             "tied_aliases": sorted(tied),
+            "unrotated": unrotated,
             "state_dict": compressed,
         },
         out_dir / "compressed.pt",
