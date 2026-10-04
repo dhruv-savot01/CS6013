@@ -1187,3 +1187,93 @@ Sixty steps (~1,000 traces) of distillation remove the repetition loops. The rem
 Steps 60 and 160 are statistically identical, and KL plateaus at ~0.022 after step 160. The rank-8 adapter is saturated, so the remaining gap comes from the base quantizer. The run was stopped at step ~225; the checkpoint is in ~/cs6013_work/distill/r8/state.pt.
 
 Next: free budget with a frequency-aware embedding (math-seen rows ~3.1 b/w, others ~1.7; measured 1.79 b/w, KL 0.0132) and spend it on MLP and linear-attn rates. Then re-distill; 60-100 steps suffice.
+
+## 2026-10-02 -- 10% tier (<= 1.60 b/w all-in): `tenpct_submission/`
+
+Fork of `ecsq_submission/`. Tooling: `scripts/tenpct/` (run_build/run_steps sbatch, kl_eval.py,
+recover.py, pack_adapter.py, gen_onpolicy.py). Sizes from `scripts/nl_size.py`, which includes
+adapter tensors (they live in `state_dict`). KL proxy = KL(bf16 || model) per token on 65.5k
+held-out bf16 thinking-trace tokens (calib file offset 1.0M, beyond the GPTQ window).
+
+**Bug found in the 20% recipe (ecsq_submission, not edited):** `_solve_row_step` cannot reach the
+8.0-bit target under the +-127 clamp, so alpha collapses to 1e-3 and `linear_attn.in_proj_a/b`
+(the most sensitive tensors) are clipped to +-0.127 RMS: measured relative error 0.935 / 0.942 in
+`e20_s1_ecsq_rht_hf` layer 0. The tenpct quantizer uses per-row absmax INT8 for rate >= 8.
+
+Quantizer changes vs 20%: (1) per-tensor reconstruction LUT -- bin centroids, then Hessian-metric
+least-squares refit (Gaussian sim at 1.5 b: midpoint 2.38 dB from RD bound, centroid 1.53 dB;
+measured hw err L14 gate -17%); (2) GPTQ rate correction (one re-run with alpha rescaled, GPTQ
+inflates entropy at low rate); (3) frequency-aware embedding: 23,304 rows seen in math text
+(MetaMathQA/GSM8K train + bf16 thinking traces) at 3.0 b, the rest at 0.9 / 0.6 b, GPTQ against
+the lm_head Hessian (final normed hidden states) + I, input-dim-only RHT; (4) optional QTIP-style
+bitshift trellis (L=12, k=3, V=2 = 1.5 b/w, random Gaussian codebook, 64x16-tile sequences,
+BlockLDLQ with 16-col blocks); (5) per-row LS step refit. Recovery: `recover.py` trains int8 LoRA +
+per-row/col fp16 gains on every quantized linear + all raw-stored params (norms, dt_bias, A_log;
+free), forward KL to bf16 on the 5,395 bf16 traces (max-len 4096, accum 16), private fla kernels
+(~920 tok/s on A40).
+
+| arm | config | % bf16 | b/w | KL | top-1 | MATH-500 (seed 0) | delta | p | trunc |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bf16 | -- | 100% | 16 | 0 | 1 | 0.8812 | -- | -- | 27 |
+| 40% frozen (ref) | | 39.48% | 6.32 | 0.0012 | 0.989 | 0.8906 | | | |
+| e20 20% stage 1 (ref) | | 19.75% | 3.16 | 0.141 | 0.878 | 0.2437 (main session) | | | |
+| t10_T0_base | ECSQ+LUT, rates gate/up 1.42 down/qkv 1.52 z 1.35 out 2.25 q 1.6 kv 3.0 o 2.4 ab INT8, L0-1 +0.5, emb 3.0/0.9 | 9.61% | 1.537 | 0.303 | 0.835 | 0.0813 | -80.0 | 0.000 | 305 |
+| t10_T1_trellis | T0 + trellis 1.5 b on MLP & LA qkv (L2-31), emb unseen 0.6 | 9.51% | 1.521 | 0.215 | 0.858 | not run | | | |
+| t10_T0_R1 | T0 + recover r12 + gains + free, 267 steps / 150 min | 9.97% | 1.595 | 0.158 | 0.883 | 0.5344 | -34.7 | 0.000 | 114 |
+| **t10_T1_R2** | T1 + recover r16 + gains + free, 176 steps / 100 min, lr 1.5e-4 | **9.97%** | **1.595** | 0.127 | 0.894 | **0.6312** | -25.0 | 0.000 | 99 |
+
+Trellis vs ECSQ on real 262k-token Hessians (per-tensor hw-err geomean, T1/T0, layers 2-31):
+gate 0.72, up 0.73 (rate 1.42 -> 1.5), down 0.83 (1.55 -> 1.52), LA qkv 0.85 (same rate);
+non-trellis tensors 1.00. Trellis build cost: ~65 min compress vs 14 min.
+R1 train KL/token: 0.25 (step 1) -> 0.168 (20) -> 0.125 (70) -> 0.113 (95) -> 0.100 (255).
+
+Per-level accuracy (L1/L2/L3/L4/L5): bf16 .893/1.00/.926/.857/.786; T0 .286/.214/.059/.024/.000;
+T0_R1 .786/.929/.559/.488/.214; T1_R2 .786/.964/.574/.690/.345.
+
+**Arm verdicts.**
+- T0 (scalar ECSQ+LUT, no recovery): kept as base for the recovery ablation only. It collapses
+  (0.08, 305/320 truncated = non-termination), as the literature predicts at ~1.5 b/w.
+- T1 (trellis on MLP + LA qkv): kept. KL 0.303 -> 0.215 with 16 MB *less* storage. It was not evaluated
+  alone; its value shows up after recovery (R2 vs R1).
+- R1 (T0 + recovery, r12): 0.08 -> 0.53. Recovery is the dominant lever.
+- **R2 (T1 + recovery, r16): best build, 0.6312 at 9.97%.** It beats R1 by +9.7 pts at the same size,
+  with fewer training steps (176 vs 267). The gain is concentrated in L4/L5.
+- R3 (on-policy GKD round on R2): prepared (`scripts/tenpct/gen_onpolicy.py`, `recover.py --init-state`,
+  mixed traces), but cancelled at wrap-up before it ran. Not measured.
+- Not confirmed on SAMPLE_SEED=1 (the user stopped new jobs). The seed-0 number carries selection bias over 2 recovered arms.
+
+**Best build reproduction (t10_T1_R2):** see `tenpct_submission/README.md`. Artifacts:
+`~/cs6013_work/nl/t10_T1_R2/compressed.pt` (838,632,616 B text tower), restored `~/cs6013_work/nl/t10_T1_R2_hf`,
+adapter state `~/cs6013_work/tenpct/runs/T1_R2/state.pt`.
+
+**Next steps (not run):**
+(1) seed-1 confirmation;
+(2) the on-policy round (R3; truncation is still 99/320 vs 27 for bf16);
+(3) trellis on the remaining ECSQ tensors (z, out_proj, FA) with tail-biting / L=14;
+(4) rebalance rates now that recovery exists. For example, a smaller LoRA rank, since the 20% tier saturated at r8, with the freed bits going to the base.
+
+## 2026-10-02 -- 20% rev-3 result and AIME 2024+2025 cross-check
+
+**20% rev-3** (a/b gate clipping fixed, frequency-aware embedding, MLP/lin-attn rates raised, r8 distill 100 steps):
+19.77% base + 0.0352 b/w adapter = **19.99%**. MATH-500 seed 0: **0.8594** (275/320), delta -2.2 vs bf16 0.8812, p=0.31,
+truncated 33. L1-5 .857/1.00/.897/.857/.738. Beats rev-1 step 60 (0.8406). Best 20% build; not yet confirmed on seed 1.
+
+**AIME 2024+2025** (60 problems x 4, temperature 1, 32K, thinking on; `--dataset aime`):
+
+| arm | AIME acc | delta | p | truncated |
+| --- | ---: | ---: | ---: | ---: |
+| bf16 | 0.4333 | -- | -- | 137/240 |
+| 20% rev-3 | 0.3875 | -4.6 | 0.13 | 152 |
+| 20% rev-1 step 60 | 0.3375 | -9.6 | 0.001 | 149 |
+| 10% T1_R2 | 0.0625 | -37.1 | <0.001 | 220 |
+| 40% frozen | 0.4208 | -1.2 | 0.66 | 141 |
+
+bf16 truncates 57% of AIME samples at 32K, so absolute AIME accuracy is budget-limited.
+
+## 2026-10-04 -- Track 2: measured linear-layer speedups per tier (A40)
+
+`scripts/track2/` (code_support.py, bench_kernels.py, bench_graph.py). Whole-model linear stack (249 linears,
+distinct weights, one CUDA graph), per-token, M=1: bf16 16.46 ms; 40% W8A16 8.23 ms (2.00x);
+20% W4A16+Hadamard 5.68 ms (2.90x), +unmerged r8 LoRA 6.95 ms (2.37x; 1.53x at M=8);
+10% 2-bit LUT proxy + W4A16 + Hadamard 6.46 ms (2.55x), +r16 LoRA 7.91 ms (2.08x).
+Submissions as shipped restore to bf16 (x1.00). Details: docs/report_notes_full.md section 12.
