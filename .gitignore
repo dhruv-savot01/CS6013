@@ -15,3 +15,7 @@ cs6013ProjectGrading*.csv
 evaluation/results/*
 !evaluation/results/runs.jsonl
 cs6013ProjectGrading*
+
+# Data bundled inside submission folders is part of the submission.
+!24B4238/**/*.pt
+!tenpct_submission/compression/assets/*.pt
