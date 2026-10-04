@@ -30,17 +30,40 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from common import EvalPrediction, save_results, summarize_predictions
+from common import EvalExample, EvalPrediction, save_results, summarize_predictions
 from evaluate_math500 import (
     answers_equivalent,
     build_math500_examples,
+    build_math_prompt,
     extract_boxed,
     grouped_accuracy,
 )
 
 
+def build_aime_examples() -> list[EvalExample]:
+    """All 60 AIME 2024 + 2025 problems (integer answers 0-999), same prompt as MATH-500.
+
+    ``level`` holds the year so the per-level breakdown reads per contest year.
+    """
+    from datasets import load_dataset
+
+    out = []
+    for doc in load_dataset("HuggingFaceH4/aime_2024", split="train"):
+        out.append(EvalExample(
+            example_id=f"aime2024/{doc['id']}", prompt=build_math_prompt(doc["problem"]),
+            gold=str(doc["answer"]).strip(), metadata={"level": "2024", "subject": None}))
+    for doc in load_dataset("MathArena/aime_2025", split="train"):
+        out.append(EvalExample(
+            example_id=f"aime2025/{doc['problem_idx']}", prompt=build_math_prompt(doc["problem"]),
+            gold=str(doc["answer"]).strip(),
+            metadata={"level": "2025", "subject": ",".join(doc["problem_type"] or [])}))
+    return out
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--dataset", choices=["math500", "aime"], default="math500",
+                   help="aime = all 60 AIME 2024+2025 problems (--sample ignored)")
     p.add_argument("--model", required=True, help="HF model id or local path")
     p.add_argument("--tokenizer", default=None, help="defaults to --model")
     p.add_argument("--sample", type=int, default=80)
@@ -61,8 +84,11 @@ def main() -> int:
     args = parse_args()
     from vllm import LLM, SamplingParams
 
-    examples = build_math500_examples(sample=args.sample, sample_seed=args.sample_seed)
-    print(f"Loaded {len(examples)} MATH-500 examples", flush=True)
+    if args.dataset == "aime":
+        examples = build_aime_examples()
+    else:
+        examples = build_math500_examples(sample=args.sample, sample_seed=args.sample_seed)
+    print(f"Loaded {len(examples)} {args.dataset} examples", flush=True)
 
     llm = LLM(
         model=args.model,
@@ -104,7 +130,7 @@ def main() -> int:
     summary = summarize_predictions(predictions)
     by_level = grouped_accuracy(predictions, "level")
     print(
-        f"MATH-500 accuracy: {summary['accuracy']:.4f} "
+        f"{args.dataset} accuracy: {summary['accuracy']:.4f} "
         f"({summary['num_correct']}/{summary['num_examples']}), "
         f"parse_rate={summary['parse_rate']:.4f} truncated={truncated} | {elapsed:.0f}s, "
         f"{n_tokens / elapsed:.0f} tok/s"
@@ -115,7 +141,7 @@ def main() -> int:
 
     save_results(
         args.output,
-        benchmark="math500",
+        benchmark=args.dataset,
         model_name=args.model,
         summary={**summary, "by_level": by_level,
                  "by_subject": grouped_accuracy(predictions, "subject")},

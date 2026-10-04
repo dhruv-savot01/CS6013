@@ -20,10 +20,15 @@ TAG="${TAG:?TAG required}"
 MODEL="${MODEL:-Qwen/Qwen3.5-4B}"
 SAMPLE="${SAMPLE:-80}"
 SAMPLE_SEED="${SAMPLE_SEED:-0}"
-RESULT="evaluation/results/vllm/math500_${TAG}_n${SAMPLE}s${SAMPLE_SEED}_t1x4.json"
+DATASET="${DATASET:-math500}"
+if [ "$DATASET" = aime ]; then
+  RESULT="evaluation/results/vllm/aime2425_${TAG}_t1x4.json"
+else
+  RESULT="evaluation/results/vllm/math500_${TAG}_n${SAMPLE}s${SAMPLE_SEED}_t1x4.json"
+fi
 mkdir -p evaluation/results/vllm logs
 echo "=== node: $(hostname) job=${SLURM_JOB_ID:-none} tag=$TAG model=$MODEL ==="
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv || true
 "$PY" evaluation/evaluate_math500_vllm.py --model "$MODEL" --tokenizer Qwen/Qwen3.5-4B \
-  --sample "$SAMPLE" --sample-seed "$SAMPLE_SEED" --output "$RESULT" ${EXTRA_ARGS:-}
+  --dataset "$DATASET" --sample "$SAMPLE" --sample-seed "$SAMPLE_SEED" --output "$RESULT" ${EXTRA_ARGS:-}
 echo "=== EVAL_OK $TAG -> $RESULT ==="
