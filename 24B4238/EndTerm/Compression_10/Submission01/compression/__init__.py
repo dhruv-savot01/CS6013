@@ -28,11 +28,13 @@ MEMBERS = [
     ("R400Xc8k", 16, 32.0, 7.5e-5, 2.5e-4, 2.5e-5, 8192, 258, 2, BF16_27B, "kl", "R400X"),
 ]
 SOUP_RANK = 16
-# Final stage: rejection-sampling fine-tune (Yuan et al. arXiv:2308.01825; STaR arXiv:2203.14465). Cross-entropy on
-# ``rft_traces.pt``: 1,432 correct, finished answers of the souped model itself (grader prompt and sampling, 32k
-# tokens) on a problem pool decontaminated against AIME 2024/2025 and HMMT Feb 2025, generated with vLLM by
-# scripts/curriculum/gen_pool.py in the project repo and bundled here as data.
-FINAL_STAGE = ("rft", 16, 32.0, 2.5e-5, 8e-5, 8e-6, 12288, 60, 0, ["rft_traces.pt"], "ce", None)
+# Final stage: rejection-sampling fine-tune of the soup (Yuan et al. arXiv:2308.01825; STaR arXiv:2203.14465, two
+# rounds of data). Cross-entropy on 2,834 correct, finished self-generated answers (grader prompt and sampling, 32k
+# tokens) on a problem pool decontaminated against AIME 2024/2025 and HMMT Feb 2025: round 1 (``rft_traces_r1.pt``,
+# 1,432 answers of the souped model) and round 2 (``rft_traces_r2.pt``, 1,402 answers of the round-1 fine-tune),
+# generated with vLLM by scripts/curriculum/gen_pool.py in the project repo and bundled here as data. The two files
+# are one logical trace set (split for GitHub's 100 MB file limit).
+FINAL_STAGE = ("rft", 16, 32.0, 2.5e-5, 8e-5, 8e-6, 12288, 60, 0, [["rft_traces_r1.pt", "rft_traces_r2.pt"]], "ce", None)
 KEYS = ("name", "rank", "alpha", "lr", "lr_gain", "lr_free", "max_len", "steps", "seed", "traces", "loss", "init")
 
 

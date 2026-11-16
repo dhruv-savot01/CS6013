@@ -72,7 +72,9 @@ def _chunk_kl(h_s, h_t, lm_s, lm_t, mask):
 def _load_traces(files, max_len, rng):
     traces = []
     for name in files:  # each file shuffled, then the mix (as recover.py in the project repo)
-        tr = torch.load(HERE / name)["traces"]
+        # a list of names is one logical file split into parts (GitHub's 100 MB file limit): concatenated in order
+        parts = name if isinstance(name, (list, tuple)) else [name]
+        tr = [t for part in parts for t in torch.load(HERE / part)["traces"]]
         rng.shuffle(tr)
         traces += tr
     rng.shuffle(traces)
