@@ -16,10 +16,10 @@ and decompression reads only `--checkpoint_path`.
 # dtype
 
 - Base model: `torch.bfloat16`.
-- Compressed checkpoint (`compressed.pt`): range-coded integer codes, about 3.2 bits/weight on average
-  for the decoder linears, with fp16 scales; int8 for a small adapter and for `linear_attn.in_proj_a/b`.
-  `linear_attn.A_log` and `linear_attn.norm.weight` stay `torch.float32` and the remaining small tensors
-  stay `torch.bfloat16`, as in the base checkpoint.
+- Compressed checkpoint (`compressed.pt`): low-bit integer codes (about 3.2 bits/weight on average)
+  with `torch.float16` scales, plus some `torch.int8` tensors. `linear_attn.A_log` and
+  `linear_attn.norm.weight` stay `torch.float32` and a few small tensors stay `torch.bfloat16`, as in
+  the base checkpoint.
 - Decompressed model: `torch.bfloat16` (with the same float32 tensors as the base checkpoint).
 
 # Compress
