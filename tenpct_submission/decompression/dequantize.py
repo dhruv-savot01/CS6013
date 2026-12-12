@@ -100,6 +100,23 @@ def trellis_values(name: str, info: dict, sd: dict) -> torch.Tensor:
 
 def dequantize_tensor(name: str, info: dict, sd: dict, code_offset: int, rotation_seed: int,
                       hadamard_block: int) -> torch.Tensor:
+    w = _dequantize_stored(name, info, sd, code_offset, rotation_seed, hadamard_block)
+    if "prune" not in info:
+        return w
+    # MLP neuron pruning: the stored matrix holds only kept neurons; pruned ones are zero.
+    pi = info["prune"]
+    keep = np.unpackbits(sd[pi["key"]].numpy())[:pi["full_shape"][pi["axis"]]].astype(bool)
+    idx = torch.from_numpy(np.nonzero(keep)[0])
+    full = torch.zeros(pi["full_shape"], dtype=w.dtype)
+    if pi["axis"] == 1:
+        full[:, idx] = w
+    else:
+        full[idx] = w
+    return full
+
+
+def _dequantize_stored(name: str, info: dict, sd: dict, code_offset: int, rotation_seed: int,
+                       hadamard_block: int) -> torch.Tensor:
     out_dim, in_dim = info["shape"]
     if "trellis" in info:
         w = trellis_values(name, info, sd) * sd[name + SCALE_SUFFIX].to(torch.float32).unsqueeze(1)

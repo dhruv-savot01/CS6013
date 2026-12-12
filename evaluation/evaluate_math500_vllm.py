@@ -40,7 +40,7 @@ from evaluate_math500 import (
 )
 
 
-def build_aime_examples() -> list[EvalExample]:
+def build_aime_examples(build_math_prompt=build_math_prompt) -> list[EvalExample]:
     """All 60 AIME 2024 + 2025 problems (integer answers 0-999), same prompt as MATH-500.
 
     ``level`` holds the year so the per-level breakdown reads per contest year.
@@ -60,10 +60,32 @@ def build_aime_examples() -> list[EvalExample]:
     return out
 
 
+def build_hmmt_examples(build_math_prompt=build_math_prompt) -> list[EvalExample]:
+    """All 30 HMMT February 2025 problems (MathArena/hmmt_feb_2025). Answers are exact expressions, not
+    integers. Evaluation only, never used for training or calibration."""
+    from datasets import load_dataset
+
+    return [EvalExample(
+        example_id=f"hmmt2025/{doc['problem_idx']}", prompt=build_math_prompt(doc["problem"]),
+        gold=str(doc["answer"]).strip(),
+        metadata={"level": ",".join(doc["problem_type"] or []), "subject": None})
+        for doc in load_dataset("MathArena/hmmt_feb_2025", split="train")]
+
+
+def build_hmmt_nov_examples(build_math_prompt=build_math_prompt) -> list[EvalExample]:
+    """All 30 HMMT November 2025 problems (MathArena/hmmt_nov_2025). Expression answers. Evaluation only."""
+    from datasets import load_dataset
+
+    return [EvalExample(
+        example_id=f"hmmtnov2025/{doc['problem_idx']}", prompt=build_math_prompt(doc["problem"]),
+        gold=str(doc["answer"]).strip(), metadata={"level": "hmmt_nov", "subject": None})
+        for doc in load_dataset("MathArena/hmmt_nov_2025", split="train")]
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--dataset", choices=["math500", "aime"], default="math500",
-                   help="aime = all 60 AIME 2024+2025 problems (--sample ignored)")
+    p.add_argument("--dataset", choices=["math500", "aime", "hmmt", "hmmt_nov"], default="math500",
+                   help="aime = all 60 AIME 2024+2025 problems, hmmt = all 30 HMMT Feb 2025 problems (--sample ignored)")
     p.add_argument("--model", required=True, help="HF model id or local path")
     p.add_argument("--tokenizer", default=None, help="defaults to --model")
     p.add_argument("--sample", type=int, default=80)
@@ -76,7 +98,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.92)
     p.add_argument("--max-num-seqs", type=int, default=256)
+    p.add_argument("--tensor-parallel-size", type=int, default=1, help="GPUs per model (27B bf16 needs 2 x 48 GB)")
     p.add_argument("--output", required=True)
+    p.add_argument("--greedy", action="store_true",
+                   help="greedy decoding (temperature 0, one sample); with --protocol grader the grader's prompt, "
+                        "32000-token limit and presence penalty are kept")
+    p.add_argument("--protocol", choices=["ours", "grader"], default="ours",
+                   help="grader: the course grader's prompt and sampling (top_p 0.95, top_k 20, presence 1.5, "
+                        "32000 tokens), from ~/CS6013Fall_ProjectEval/configs/eval_config.yaml")
     return p.parse_args()
 
 
@@ -84,8 +113,31 @@ def main() -> int:
     args = parse_args()
     from vllm import LLM, SamplingParams
 
-    if args.dataset == "aime":
+    if args.dataset in ("hmmt", "hmmt_nov", "math500"):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "concise"))
+        from grader_settings import grader_extract_boxed, grader_match
+
+    sampling = dict(temperature=args.temperature, top_p=args.top_p)
+    if args.protocol == "grader":
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "concise"))
+        from grader_settings import GRADER_MAX_NEW_TOKENS, GRADER_SAMPLING, grader_prompt
+        sampling = dict(GRADER_SAMPLING)
+        args.max_new_tokens = GRADER_MAX_NEW_TOKENS
+        if args.dataset == "math500":  # same stratified draw, grader prompt
+            from datasets import load_dataset
+            problems = {str(d["unique_id"]): d["problem"] for d in load_dataset("HuggingFaceH4/MATH-500", split="test")}
+            examples = build_math500_examples(sample=args.sample, sample_seed=args.sample_seed)
+            for ex in examples:
+                ex.prompt = grader_prompt(problems[ex.example_id])
+        else:
+            examples = {"aime": build_aime_examples, "hmmt": build_hmmt_examples,
+                        "hmmt_nov": build_hmmt_nov_examples}[args.dataset](grader_prompt)
+    elif args.dataset == "aime":
         examples = build_aime_examples()
+    elif args.dataset == "hmmt":
+        examples = build_hmmt_examples()
+    elif args.dataset == "hmmt_nov":
+        examples = build_hmmt_nov_examples()
     else:
         examples = build_math500_examples(sample=args.sample, sample_seed=args.sample_seed)
     print(f"Loaded {len(examples)} {args.dataset} examples", flush=True)
@@ -99,10 +151,13 @@ def main() -> int:
         max_num_seqs=args.max_num_seqs,
         limit_mm_per_prompt={"image": 0, "video": 0},
         trust_remote_code=True,
+        tensor_parallel_size=args.tensor_parallel_size,
     )
-    params = SamplingParams(
-        temperature=args.temperature, top_p=args.top_p, max_tokens=args.max_new_tokens,
-        n=args.n_samples, seed=args.seed)
+    if args.greedy:
+        sampling.update(temperature=0.0, top_p=1.0)
+        sampling.pop("top_k", None)
+        args.n_samples = 1
+    params = SamplingParams(max_tokens=args.max_new_tokens, n=args.n_samples, seed=args.seed, **sampling)
     conversations = [[{"role": "user", "content": ex.prompt}] for ex in examples]
 
     start = time.time()
@@ -118,11 +173,17 @@ def main() -> int:
             n_tokens += len(comp.token_ids)
             truncated += comp.finish_reason == "length"
             pred = extract_boxed(response)
+            if args.dataset in ("hmmt", "hmmt_nov") or (args.dataset == "math500" and args.protocol == "grader"):
+                # expression answers: grade exactly as the course grader (math_verify)
+                pred = grader_extract_boxed(response)
+                correct = grader_match(pred, ex.gold)
+            else:
+                correct = answers_equivalent(pred, ex.gold)
             predictions.append(EvalPrediction(
                 example_id=f"{ex.example_id}#{k}",
                 gold=ex.gold,
                 prediction=pred,
-                correct=answers_equivalent(pred, ex.gold),
+                correct=correct,
                 response=response,
                 metadata={**ex.metadata, "finish_reason": comp.finish_reason},
             ))
@@ -150,8 +211,9 @@ def main() -> int:
             "engine": "vllm",
             "sample": args.sample,
             "sample_seed": args.sample_seed,
-            "temperature": args.temperature,
-            "top_p": args.top_p,
+            "protocol": args.protocol,
+            "greedy": args.greedy,
+            "sampling": sampling,
             "n_samples": args.n_samples,
             "seed": args.seed,
             "truncated": truncated,

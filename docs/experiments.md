@@ -1277,3 +1277,836 @@ distinct weights, one CUDA graph), per-token, M=1: bf16 16.46 ms; 40% W8A16 8.23
 20% W4A16+Hadamard 5.68 ms (2.90x), +unmerged r8 LoRA 6.95 ms (2.37x; 1.53x at M=8);
 10% 2-bit LUT proxy + W4A16 + Hadamard 6.46 ms (2.55x), +r16 LoRA 7.91 ms (2.08x).
 Submissions as shipped restore to bf16 (x1.00). Details: docs/report_notes_full.md section 12.
+
+## 2026-11-03 -- Channel-based bit allocation at 40% (no fine-tuning)
+
+Question: GPTQ only minimizes each layer's own unweighted output error. Does giving precision to
+channels that matter for math do better at equal size? Scripts: `scripts/experiments/mechinterp/`.
+Data: 120+120 bf16 math traces (MetaMathQA train, split A/B) and 120 non-math MMLU-Pro traces
+(history, law, philosophy, psychology, biology, health). No AIME or MATH-500 data used for fitting.
+
+Measured per row and column on every decoder linear: activation energy, and the diagonal Fisher of
+the final token distribution w.r.t. the weights (labels sampled from the model, so end to end
+across layers).
+
+Channels exist structurally: selectivity of MLP neurons in layer L correlates with the
+connection-weighted selectivity of neurons in L+1, r = +0.33 to +0.55 (permutation null sd ~0.02),
+over 8 sampled layer pairs. Connection strength is from weights only, so this is correlational.
+
+Real builds: frozen nlE2 recipe (GPTQ, write-back, trace calibration) plus per-row step
+multipliers, clamped to +-1 bit on a 1/4-bit grid, rate-neutral by high-resolution estimate. Size is
+order-0 entropy per row class. KL on 65,504 held-out trace tokens (`scripts/tenpct/kl_eval.py`).
+
+| build | % bf16 | KL | top-1 | KL change |
+| --- | ---: | ---: | ---: | ---: |
+| none (reproduces frozen 40%: 3,320,941,694 B vs real 3,321,067,504 B) | 39.48% | 0.00122 | .9889 | - |
+| fisher, math traces | 39.45% | 0.00081 | .9920 | -34% |
+| fisher, non-math traces | 39.45% | 0.00086 | .9912 | -30% |
+| flat: no activation or Fisher data, only evens out absolute step sizes | 39.37% | 0.00088 | .9905 | -28% |
+| activation only | 39.43% | 0.00097 | .9906 | -20% |
+| math selectivity only | 39.41% | 0.00097 | .9907 | -20% |
+
+Reading: the flat control beats activation and selectivity while being smaller, so those two
+signals hurt relative to using no signal. Most of the gain comes from replacing row amax/qmax steps
+with more even absolute steps. Adjusted to equal size, math Fisher is about 6% below flat and
+non-math Fisher about equal to flat, so channel importance adds a small amount on top.
+Second-order predictions were unreliable (math Fisher -53% predicted, -34% real; activation -6%
+predicted, -20% real). AIME results for fisher and flat are pending; KL is only a proxy.
+
+## 2026-11-03 -- Can the MLP be shrunk to a lower dimension? (`mechinterp/mlp_structure.py`, `mlp_tradeoff.py`)
+
+Idea tested (user's): replace MLP projections with a low-dimensional form, down to a single vector.
+Only the MLP is compressed in these arms. KL on 16,376 held-out trace tokens; no GPTQ or rotation.
+Rank-k arms keep unquantized factors in the KL but are charged 8-bit factor storage, which favors them.
+
+| replacement | b/w if 8-bit factors | KL (top-1) | plain ECSQ rounding, nearest rate |
+| --- | ---: | --- | --- |
+| up rank 1 | 0.004 | 11.28 (.025) | n/a |
+| gate rank 1 | 0.004 | 7.34 (.060) | n/a |
+| down rank 1 | 0.004 | 9.34 (.057) | n/a |
+| up rank 256 | 1.02 | 1.79 (.573) | 0.288 at 1.19 b/w |
+| up rank 1024 | 4.09 | 0.286 (.832) | 0.0046 at 4.00 b/w |
+| all three rank 1024 | 4.09 | 0.737 (.748) | 0.0118 at 4.00 b/w |
+
+Output R^2 on held-out traces, up rank 1 with down refit by least squares: L3 .759, L14 .677, L22 .708,
+L31 .938. Rounding up at 3 b/w with refit: .995, .993, .995, .999.
+
+The values do not support it. Sampled layers 3/14/22: 90% of MLP output energy needs 996-1127 of 2560
+dimensions, 99% needs about 2100; hidden activations need 2349-3834 of 9216 for 90%, 6755-8052 for 99%.
+Nearest-neighbor neuron cosine has median .09-.25 with none above 0.9 in gate or up.
+Exception: layer 31, where 3 dimensions hold 50% of output energy and rank 1 with refit reaches R^2 .94.
+
+Neuron removal: bottom 50% of neurons by Fisher hold 22% of predicted damage. Keeping 50%: Fisher plus
+refit KL 0.238, random plus refit 0.598, so the importance ranking is real.
+
+Fewer neurons at more bits vs all neurons, equal MLP storage (KL, MLP only):
+
+| b/w over original MLP weights | all neurons | best with fewer neurons |
+| --- | ---: | --- |
+| ~1.3 | 1.11 (at 1.36) | 0.345 (50% kept, at 1.22) |
+| ~1.65 | 0.424 (at 1.70) | 0.234 (60% kept, at 1.61) |
+| ~2.0 | 0.211 (at 2.06) | 0.143 (75% kept, at 2.02) |
+| ~2.5 | 0.087 | 0.088 (90% kept), tie |
+| ~3.2 | 0.034 | 0.052 (90% kept), worse |
+
+So removal can only help below about 2.5 b/w, i.e. the 10% tier's MLP. Not yet compared with the
+real 10% pipeline, whose trellis and GPTQ are much better than rounding (T1 whole-model KL 0.215).
+
+## 2026-11-03 -- 3-bit embedding alone on AIME (`scripts/experiments/emb_only_grid.py`)
+
+Only the tied embedding is compressed: per-row midrise grid with exactly 8 levels, MSE-optimal step
+(k = 0.61 x row RMS), plain rounding with no GPTQ, no frequency-aware rates and no recovery; relative
+error 0.204. Every other tensor is bit-identical to the original.
+
+| arm | AIME 2024+25 (of 240) | delta | p | truncated | finished / correct |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bf16 | 0.4333 | - | - | 137 | 103 / 103 |
+| embedding 3-bit only | 0.3500 | -8.3 pts | 0.005 | 157 | 83 / 81 |
+
+The loss is almost entirely answers failing to finish within 32K tokens, not wrong finished answers.
+So uniform plain 3-bit is not free for the embedding on long reasoning, unlike 4-bit on the older
+MATH-500 greedy test (0.722 vs 0.724). 4-bit has not been run on AIME.
+
+AIME results for the 40% channel builds (2026-11-04), 240 answers, paired test:
+
+| build | AIME | vs bf16 (0.4333) | vs frozen (0.4208) | truncated |
+| --- | ---: | ---: | ---: | ---: |
+| fisher, math | 0.4292 | p 1.00 | p 0.83 | 138 |
+| flat control | 0.4500 | p 0.56 | p 0.20 | 136 |
+
+Neither is distinguishable from bf16 or the frozen build, as expected for a tier already at parity.
+
+## 2026-11-05 -- CLAQ on real tensors (`scripts/experiments/claq/`)
+
+Source: Wang et al., "CLAQ: Pushing the Limits of Low-Bit Post-Training Quantization for LLMs", arXiv:2405.17233.
+The authors' code is not public (github.com/fayuge/CLAQ returns 404), so this is a reimplementation from the
+paper. Interpretations are listed in `claq_bench.py`. Results: `~/cs6013_work/claq/`.
+
+Setup: 8 tensors from layers 14, 15 and 30; 624 quantizer runs in 29 minutes. No model forward pass, generation,
+KL or AIME. Hessian-weighted error on a held-out Hessian; GPTQ uses a different one. Rates are true sizes:
+fixed-length codes, per-column bf16 codebooks, reserved values and position-mask entropy.
+
+Limitation found afterwards: both cached Hessians (`research20/hess`, `hess_eval`, 2026-10-01) come from only
+8 x 512 = 4,096 tokens, while real builds and the CLAQ paper use 128 x 2,048 = 262,144. That is rank-deficient for
+`down_proj` (9,216 inputs) and thin for the rest, so GPTQ is weaker here than in a real build and the held-out
+metric is noisy. Treat every ratio below as provisional until the whole-model build further down.
+
+Reimplementation check: K-means at the same bits beats official-style fixed-rate GPTQ on all 8 tensors
+(error 0.28x at 2 bits, 0.38x at 3, 0.62x at 4), which reproduces the paper's ordering.
+
+Against our scalar stage, at the same true size (best of ECSQ+GPTQ, +RHT, +RHT+LUT, geometric mean):
+see the table printed by `summarize.py`. Paper's fusion settings lose by 1.6-1.9x; K-means alone by 1.8x at 2
+bits, 2.1x at 3 and 3.2x at 4. No CLAQ setting beat that baseline on any tensor. Entropy-coding the K-means
+codes does not close the gap (fusion settings still 1.4-1.7x).
+
+Premise check over 200 matrices: at the paper's S=13, 98.6% of columns contain no outlier (outlier rate 7e-6;
+kurtosis 3.3-5.8 by class). Top-10% column choice is therefore mostly arbitrary here, and random column choice
+is only about 1% worse at 3.24 bits (1.91x vs 1.94x, against ECSQ+GPTQ+RHT).
+
+Column-level steps inside ECSQ (step^2 x d_j constant, capped at +-1 bit; `claq_checks.py`): worse on held-out
+data for 14 of 16 tensors at 3.25 b/w, for example `layers.14.mlp.down_proj` 0.51x on the fit Hessian but 1.84x
+on the held-out one. This fit/held-out gap may come from the 4,096-token Hessians rather than the method, so it
+does not show the idea fails with real calibration. Exceptions: `layers.30.mlp.down_proj` 0.75x and
+`layers.31.mlp.down_proj` 0.52x. With RHT only 5% is left on layer 30; layer 31 was not measured with RHT.
+
+Not a verdict on CLAQ: a whole-model build is the actual test.
+
+**Whole-model build (`build_claq.py`), 2026-11-05.** Same 128 x 2048 calibration tokens, layer order and write-back
+as the 20% tier; every decoder linear gets the same bytes as in e20_r3 (19.77%, no adapter); embedding and
+in_proj_a/b unchanged. CLAQ settings: 0.13 b/w outliers (Setting 2), S=13, B={b, b+1} with the fraction filling each
+tensor's budget (mean 19% of columns at the higher width). KL on 65,504 held-out trace tokens:
+
+| build | % bf16 | KL | top-1 | AIME |
+| --- | ---: | ---: | ---: | ---: |
+| e20_r3 (existing) | 19.77% | 0.02700 | .9404 | 0.3667 (156 truncated) |
+| control through `build_claq.py` | 19.77% | 0.02702 | .9410 | not run |
+| CLAQ | 19.77% | 0.03986 | .9327 | 0.2917 (174 truncated) |
+
+The control reproduces e20_r3 (876 bytes apart, KL 0.02702 vs 0.02700), so the comparison is sound. CLAQ's KL is 48%
+higher at equal size, a smaller gap than the 1.9x tensor-level error suggested. If its codes were also
+entropy-coded, the same CLAQ model would be 19.17% (50 MB smaller); no build was made that spends those bytes.
+
+AIME 2024+2025 (240 answers, paired): CLAQ 0.2917 vs 0.3667, -4.5 problems, p=0.002. Verdict: CLAQ is worse on
+this model at the 20% size, on both KL and AIME. Not pursued further. (Reference: e20_r3 base vs bf16 -4.0
+problems, p=0.013; the r8 adapter brings it to 0.3875, p=0.13.)
+
+Baseline provenance (checked 2026-11-05): all 1,224 tensors of `e20_r3/compressed.pt` are bit-identical to the
+submitted `hf_upload/24B4238-Midsem-Compression20-Submission01/compressed.pt`; the submission only adds 992
+int8 LoRA tensors (rank 8, alpha 16 as stored). Decoded `e20_r3` codes equal `e20_r3_hf` weights exactly on three
+sampled tensors. So the AIME baseline is the submitted 20% model without its adapter. The GRPO run
+(`grpo_adapter`, `sub20_grpo_merged`) was on the September 16.9% build and is unrelated.
+
+CLAQ + adapter: the frozen 20% `distill_lora` and `_q8` run unchanged on the CLAQ build (`adapter_claq.py`),
+merged as the decompressor does. Jobs: training 374942, AIME 374943.
+
+Correction: 374942 was cancelled. The submitted adapter (`distill/r8rev3/state.pt`, job 326963) was trained with
+`scripts/distill_lora.py --rank 8 --alpha 16 --lr 2e-4 --max-steps 100`, seed 0, on `e20_r3_hf`; the stored payload
+says alpha 16. The frozen Week08 20% `compression/distill.py` instead has ALPHA = 32 (its comment says "settings of
+the evaluated build"), and shuffles the traces differently. Rerunning that frozen code would therefore not reproduce
+the submitted adapter exactly. The frozen folder is left unchanged. The CLAQ adapter now uses the submitted run's
+exact command (job 374958, out `distill/claq_r8`, merged `nl/claq20_claq_claq_r8_hf`; AIME 374959).
+
+CLAQ + r8 adapter result (AIME 2024+2025, 240 answers, paired): 0.3500 vs the submitted 20% model's 0.3875,
+-2.2 problems, p=0.14, truncated 158/240 vs 152. The adapter narrows CLAQ's gap from -4.5 to -2.2 problems, but CLAQ
+is still lower at equal size on both KL and AIME, so there is no reason to switch. CLAQ closed.
+
+## 2026-11-05 -- OnQ / Dynamic KL on the 10% tier (`scripts/experiments/onq/`)
+
+Source: Zheng et al., "Right On Q: Recovering Reasoning under Quantization via Self-Generated Trajectories",
+arXiv:2610.29378; code github.com/Boyuannz/onq (Apache-2.0). `chunk_dkl` in `scripts/tenpct/recover.py` follows
+their `union_kl.py`: per candidate a p log(p/q) + (1-a) q log(q/p), a = stop_grad(p/(p+q)), candidates = teacher
+top-20 + student top-20 + one bucket, teacher smoothing 1e-8. With this a, the value equals Jeffreys divergence
+on the categories; only the gradient differs from it. Tests: `test_dkl.py`.
+
+Arms, all from the frozen T1_R2 adapter, seed 2, 100 steps x 16, lr 5e-5 / gain 1.7e-4 / free 1.7e-5:
+on-policy forward KL, on-policy Dynamic KL, fixed-response Dynamic KL. On-policy text: 1,500 rollouts of the
+frozen student at temperature 1, 8,192 tokens max, on MATH train Level 4-5. MATH test and AIME are not used in
+training.
+
+Differs from OnQ: the codes stay frozen and only the adapter trains (OnQ trains latent weights with STE), one
+round of rollouts rather than fresh rollouts at every step, and no block-wise calibration stage.
+
+Results so far (2026-11-05):
+- Rollouts: 1,500 on MATH train Level 4-5, only 305 (20%) finished within 8,192 tokens; 11.2M tokens.
+- Fixed-response Dynamic KL (`OQ_dkl_fix`, 9.97% size unchanged): KL 0.1301 vs T1_R2 0.1266; AIME 0.0833 vs
+  0.0625, +1.2 problems, p=0.18 (not significant); truncated 211/240 vs 220.
+- On-policy forward KL (`OQ_fkl_onp`): KL 0.1251; AIME 0.0208, -2.5 problems vs T1_R2, p=0.063; truncated 227/240.
+- On-policy Dynamic KL (`OQ_dkl_onp`): KL 0.1261; AIME 0.0458, -1.0 problems vs T1_R2, p=0.63; truncated 227/240.
+  Against on-policy forward KL: +1.5 problems, p=0.12 (same direction as the paper, not significant).
+
+Verdict: no arm beats the frozen 10% submission significantly; the frozen T1_R2 stays. One round of on-policy
+rollouts made AIME worse, not better. Likely reasons (untested): only 20% of rollouts finished, so training was
+mostly on long, looping, truncated text from hard problems, and the rollouts were never refreshed, unlike OnQ's fresh
+batch each step; only the adapter trains, not the weights. Dynamic KL did slightly better than forward KL in both
+settings, but neither difference is significant.
+
+## 2026-11-06 -- Why AIME answers hit the 32,768-token limit (`scripts/experiments/truncation/`)
+
+Our sampling (temperature 1, top_p 1, no presence penalty), not the grader's. Classes (`analyze_truncation.py`):
+
+| model | cut off | answer cut after </think> | verbatim loop | line-level loop | no repetition |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bf16 | 137 | 7 | 0 | 0 | 130 |
+| 40% (c40) | 141 | 5 | 0 | 0 | 136 |
+| 20% submitted (e20_r3_r8) | 152 | 5 | 0 | 0 | 147 |
+| CLAQ no adapter | 174 | 4 | 13 | 1 | 156 |
+| 10% submitted (T1_R2) | 220 | 9 | 1 | 0 | 210 |
+| on-policy forward KL (10%) | 227 | 14 | 33 | 1 | 179 |
+| on-policy Dynamic KL (10%) | 227 | 2 | 37 | 0 | 188 |
+
+Loops are rare except in damaged models; the on-policy arms' tails reach 24.8 hedges ("Wait", "Actually", ...)
+per 1,000 characters against about 3.3 for the others, which explains their AIME drop.
+
+27 of 60 problems are never solved by bf16, and all 108 of its samples on them are cut off. `had_answer.py` checks
+whether a cut-off answer had already written the correct number ("= N", "is N", or N ending a line), with 20 decoy
+numbers per answer to estimate spurious hits (2-4%). Estimated real hits:
+
+| model | cut off on problems bf16 solves | ...had the answer | cut off on problems bf16 never solves | ...had the answer |
+| --- | ---: | ---: | ---: | ---: |
+| bf16 | 29 | 22 | 108 | 35 |
+| 40% | 33 | 27 | 108 | 37 |
+| 20% submitted | 46 | 35 | 106 | 23 |
+| CLAQ + r8 | 51 | 39 | 107 | 26 |
+| 10% submitted | 114 | 18 | 106 | 5 |
+
+Spot check of 8 bf16 cases: 7 genuinely reached the final answer and then kept checking ("Is it that simple? Let's
+double check"); 1 was a false hit (104 inside 104*sqrt(3)). So the main cause at 40% and 20% is not looping but
+failing to commit: the model reaches the answer and keeps verifying until the limit. The 10% model mostly has not
+reached the answer.
+
+Caveat for any fix: logit distillation from the bf16 model cannot teach stopping earlier, because the teacher
+itself predicts "keep checking" at those points. Shortening needs hard-label training on shortened traces, a teacher
+that is itself concise, or RL with a length term.
+
+## 2026-11-06 -- Concise-reasoning adapters on all three tiers (`scripts/concise/`)
+
+Motivation: the cut-off analysis above. Requested by the user for all three tiers, including 40% (this adds a
+rank-8 int8 adapter there, about 0.035 b/w).
+
+1. `gen_traces.py`: bf16 on MATH train Level 4-5 (3,992 problems with a boxed reference), one sample each, with
+   the grader's exact prompt and sampling (`grader_settings.py`, checked against
+   `CS6013Fall_ProjectEval/configs/eval_config.yaml`), 12,288-token cap. MATH test and AIME are not used.
+2. `build_trimmed.py`: keep correct finished traces; cut the thinking at the end of the line where the final
+   answer is first stated (guards: not in the first 15%; one-character answers need "answer"/"boxed"); keep the
+   model's own `</think>` + written answer.
+3. `run_train.sbatch`: cross-entropy on those sequences, no teacher (logit KD from bf16 would restore the
+   re-checking). 40%: fresh r8/alpha 16 adapter, lr 1e-4. 20%: start from the submitted r8rev3 adapter, lr 5e-5.
+   10%: start from T1_R2 (recover.py, gains + free params), lr 2.5e-5. 60 steps x 16 sequences each.
+4. AIME with `--protocol grader` (new in `evaluate_math500_vllm.py`), against grader-protocol baselines for bf16,
+   40%, 20% and 10% (`g_*` result files).
+
+Trimming: 2,777 correct finished traces, 2,582 trimmed; median thinking kept 33% (p25 0.23, p75 0.48); completion
+4,985 -> 2,151 tokens on average. Spot checks: cuts land right after the answer, before "Let's double check" /
+"Alternative method"; one premature cut seen (after the first of two candidate values, which was the right one).
+
+KL vs bf16 (65k tokens): concise40 0.0153, concise20 0.0313 (e20_r3 without adapter 0.0270), concise10 0.1379
+(T1_R2 0.1266). Training on bf16's own shortened text moves the model slightly away from bf16's distribution.
+
+Grader-protocol AIME (240 answers; paired sign-flip test per problem, `compare_vllm_arms.py`):
+
+| model | acc | change vs same-tier baseline | cut off at 32,000 | cut-off change | tokens/answer |
+|---|---:|---|---:|---|---:|
+| bf16 | 0.658 | | 77 | | 21,856 |
+| 40% submitted | 0.667 | | 78 | | 21,575 |
+| concise40 | 0.704 | +2.2 problems, p=0.33 | 51 | -27 (15 problems down, 1 up), p=0.0003 | 16,590 |
+| 20% submitted | 0.567 | | 97 | | 23,171 |
+| concise20 | 0.600 | +2.0 problems, p=0.30 | 69 | -28 (19 down, 2 up), p=0.0003 | 18,926 |
+| 10% submitted | 0.129 | | 197 | | |
+| concise10 | pending | | | | |
+
+The grader protocol itself already changes the picture: bf16 is 0.658 with 77 cut off, against 0.433 with 137 cut
+off under our earlier protocol (top_p 1.0, no top_k, no presence penalty, different prompt). Earlier absolute
+AIME numbers in this log are therefore not leaderboard-comparable; relative comparisons were all within one protocol.
+
+Concise training reliably shortens the reasoning (cut-offs down about 30%, significant at both tiers) and both
+accuracy changes are positive, but neither accuracy gain is significant on 60 problems.
+
+### HMMT February 2025 as a second eval set (added 2026-11-06)
+
+`--dataset hmmt` (MathArena/hmmt_feb_2025, 30 problems x 4 samples, evaluation only). Answers are expressions, so
+HMMT is graded with the course grader's own `normalize_answer` + math_verify `answers_match`, copied into
+`grader_settings.py`. `test_grader_match.py`: our old `answers_equivalent` rejected 7 of 13 equivalent forms
+(9/sqrt23, (pi-2)/pi, reordered root pairs, 26!*2^25, sqrt(570)/12, sqrt640); the copied grader accepts all 13
+and rejects the wrong one. `\frac{-1\pm\sqrt{17}}{2}` for a two-root answer is rejected by both.
+Results file: `evaluation/results/vllm/hmmt25_g_<tag>_t1x4.json`.
+
+## 2026-11-07 -- Candidate teachers for the 20% tier: Qwen3.5-9B and Qwen3.5-27B (grader protocol)
+
+Same limits as every `g_*` run (grader prompt and sampling, 32,000 new tokens, 4 samples). 27B in bf16 on 2 x A40
+(`TP=2`, new `--tensor-parallel-size`; the wrapper's tokenizer now follows `TOKENIZER`). Tokenizer, vocab
+(248,320) and chat template are byte-identical across 4B / 9B / 27B, so token-level KD is possible with either.
+Submit script: `scripts/concise/submit_teachers.sh`.
+
+| model | AIME avg solved /60 | solved >=1 | cut /240 | HMMT avg solved /30 | solved >=1 | cut /120 |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen3.5-27B | 47.5 | 54 | 50 | 20.8 | 24 | 37 |
+| Qwen3.5-9B | 40.2 | 48 | 80 | 13.5 | 19 | 66 |
+| Qwen3.5-4B bf16 | 39.5 | 48 | 77 | 15.5 | 22 | 54 |
+| 20% submitted | 34.0 | 40 | 97 | 11.8 | 17 | 68 |
+| 10% submitted | 7.8 | 10 | 197 | 2.2 | 3 | 105 |
+
+Paired vs 4B bf16: 27B +8.0 AIME problems (p=0.0002), +5.2 HMMT (p=0.0003); 9B +0.8 AIME (p=0.75), -2.0 HMMT
+(p=0.25). On the 12 AIME problems the 4B never solves, the 27B solves 7 at least once and the 9B 2. Under these
+limits the 9B is not a stronger maths model than the 4B; the 27B clearly is. Runtimes: 9B AIME 3h38, HMMT 2h21;
+27B AIME 5h39, HMMT 3h38.
+
+## 2026-11-07 -- Byte budget per layer of the 10% and 20% builds (`scripts/layer_budget.py`)
+
+Every stored tensor (codes, scales, LUTs, trellis tables, adapter) attributed to its original weight; counts from
+the bf16 safetensors headers without the MTP head (`mtp.*`, 120.6M params, not stored or graded).
+
+| | 10% `t10_T1_R2` | 20% base `e20_r3` |
+|---|---|---|
+| total | 838.6 MB (9.97%) | 1,662.9 MB (19.77%) |
+| layers 0-1 | 30.2 MB each, 2.14 b/w | 54.2 MB, 3.84 b/w |
+| linear-attention layers | 23.6 MB, 1.67 b/w | 47.2 MB, 3.34 b/w |
+| full-attention layers | 24.0 MB, 1.78 b/w | 45.9 MB, 3.42 b/w |
+| tied embedding | 66.7 MB, 0.84 b/w | 149.0 MB, 1.88 b/w |
+| MLP gate/up/down | 153 MB each, 1.62 b/w (55% of bytes) | 311/311/320 MB, 3.29/3.29/3.39 b/w |
+
+The 10% budget is nearly flat across layers. Holding the 20% build's ~3.3 b/w per kept weight inside 838 MB would
+mean dropping about half of all block weights, so pruning has to be combined with lower rates.
+
+## 2026-11-07 -- Curriculum pool for 27B teacher traces (`scripts/curriculum/build_pool.py`)
+
+Sources: MATH *train* Level 5, Omni-MATH (answers <= 40 chars), AIME 1983-2022. Dev: AIME 2023 (29 problems).
+Test sets (AIME 2024, AIME 2025, HMMT Feb 2025) and AIME 2024 are never used. Decontamination: drop a problem
+sharing a 13-word shingle with any test/dev problem, ignoring boilerplate shingles found in >= 5 candidates.
+The first version (10-word shingles, no boilerplate rule) dropped half of old AIME on phrases like "where m and n
+are relatively prime positive integers. Find m+n". The remaining 47 drops are still mostly such phrases (kept
+conservative).
+
+| bucket | problems | sources |
+|---|---:|---|
+| easy | 3,147 | MATH-L5 2,280, Omni-MATH (<= 3.5) 867 |
+| medium | 2,321 | AIME #1-5 216, Omni-MATH (4-5.5) 2,105 |
+| hard | 1,324 | AIME #6-15 392, Omni-MATH (>= 6) 932 |
+
+294 exact duplicates dropped (mostly AIME problems also in Omni-MATH). Teacher traces: Qwen3.5-27B, grader prompt
+and sampling, 1 sample, 20,000 new tokens, on medium + hard + 800 random easy, graded with the TA matcher
+(`scripts/curriculum/gen_pool.py`, jobs 377598/377599, 2 x L40 each).
+
+## 2026-11-07 -- 10% tier: MLP neuron pruning mixed with higher-rate trellis (in progress)
+
+User's idea: at 1.6 b/w each layer has too little capacity; keep fewer neurons at more bits. Implemented behind
+env flags in `tenpct_submission/compression/quantize.py` (defaults reproduce T1):
+kept neurons = gate/up rows and down columns; down refit by least squares on kept activations
+(W_d' = W_d H[:,S] H[S,S]^-1); kept weights quantized with BlockLDLQ + trellis at k/2 b/w; pruned neurons restored
+as zeros (`dequantize.py`), keep mask 1.15 KB per layer. Equal-cost menu (kept fraction x rate = 1.5 b/w over the
+original MLP): 100% @ 1.5, 75% @ 2.0, 60% @ 2.5, 50% @ 3.0. Layers 0-1 are not pruned.
+Each build now prints the relative MLP output error per layer (`[mlperr]`, 4 calibration sequences); with an
+equal-cost menu, choosing the per-layer argmin (`scripts/prune/make_plan.py`) is optimal under additive damage.
+
+Neuron rankings compared: `act` (E[a^2] x ||W_down col||^2, local, Wanda-like); attribution patching (Nanda 2023,
+EAP arXiv:2310.10348): first-order effect of zero-ablating each neuron on the CE of correct bf16 traces,
+`scripts/prune/neuron_attrib.py`; earlier Fisher (`mechinterp/fisher.pt`).
+
+Builds: t10_P75_act, t10_P60_act, t10_P50_act, t10_T1_rerun (no pruning, for per-layer errors).
+Gate: pre-recovery KL vs T1 trellis 0.215 (`scripts/tenpct/kl_eval.py`, 65,504 tokens).
+Note: `sbatch --export` splits on commas, so CS6013_TRELLIS must be exported in the shell, not in --export.
+
+Results (pre-recovery, KL on 65,504 held-out trace tokens; sizes before the ~39 MB adapter):
+
+| build | MLP neurons kept | trellis on kept | size | KL | top-1 |
+|---|---:|---|---:|---:|---:|
+| t10_T1_trellis (submitted base) | 100% | 1.5 (3/2) | 799.8 MB | 0.2152 | .858 |
+| t10_T1_rerun (new code, pruning off) | 100% | 1.5 | - | 0.2131 | .859 |
+| t10_P75_act | 75% (6912) | 2.0 (4/2) | 798.6 MB | **0.1952** | .867 |
+| t10_P60_act | 60% (5504) | 2.5 (5/2) | - | 0.2199 | .860 |
+| t10_P50_act | 50% (4608) | 3.0 (6/2) | - | 0.2613 | .848 |
+
+Per-layer relative MLP output error (layers 2-19 mean): all 0.121, 75% 0.100, 60% 0.108, 50% 0.124; in layers 26-31
+the local optimum moves to 50-60% (L31: all .028, 75% .017, 60% .011, 50% .008). But end to end 60% and 50% are
+worse than their local errors suggest, so the local measure is biased toward pruning (refit on the same calibration
+data, no compounding). Kept-set overlap between rankings at 60%: act/attr 84-87%, attr/attr_sq 89-95%,
+attr/Fisher 83-89%. Locally, attribution ranking is slightly worse than act (60%: 0.113 vs 0.107, layers 2-17).
+Running: t10_P86_act (86% @ 1.75, k7/V4), t10_P75_attr, t10_P75late60_act (75%, 60% in layers 26-31), and
+recovery of t10_P75_act (T1_R2 recipe) -> t10_P75_R.
+
+More pre-recovery results (2026-11-07 evening):
+
+| build | KL | top-1 |
+|---|---:|---:|
+| t10_P86_act (86% @ 1.75, k7/V4) | 0.2035 | .864 |
+| t10_P60_attr (60%, attribution ranking) | 0.2147 | .862 (act ranking: 0.2199) |
+| t10_P75late60_act (75%, 60% in layers 26-31) | 0.1909 | .867 |
+| t10_P75_attr (75%, attribution ranking) | **0.1900** | .871 (act ranking: 0.1952) |
+
+Attribution patching beats the local act score end to end at both 60% and 75% (it is worse on the local MLP error),
+and going to 60% in the last layers helps. Running: t10_P75late60_attr and t10_P75late60from20_attr (job 377752),
+1,600-trace attribution on A100 (377751; the A40 run OOMed at 4096 tokens), recovery of t10_P75_act (377678).
+27B traces: queue workers on 3 dgx jobs (9 x A100) + 1 l40 job (2 x TP2); 9/30 chunks done at 20:39,
+~85% correct. Student (20%) profiling: 377626.
+
+### Recovery and AIME/HMMT (2026-11-08)
+
+Recovery = T1_R2 recipe (rank-16 int8 LoRA + gains, forward KL on 5,395 bf16 traces, 100 min).
+
+| model | size | KL | AIME acc (avg solved /60) | AIME cut /240 | HMMT acc | HMMT cut /120 |
+|---|---:|---:|---:|---:|---:|---:|
+| t10_T1_R2 (submitted) | 9.97% | 0.1266 | 0.129 (7.8) | 197 | 0.075 | 105 |
+| concise10 | - | - | 0.117 (7.0) | 143 | 0.067 | 72 |
+| t10_P75_R (75% kept, act) | 9.96% | 0.1214 | **0.175 (10.5)** | 180 | 0.092 | 88 |
+| t10_L60A_R (75%/late 60%, attribution 240 traces) | 9.95% | 0.1217 | pending | | | |
+| t10_L60B_R (75%/late 60%, attribution 1,600 traces) | 9.95% | **0.1188** | pending | | | |
+
+P75_R vs submitted: AIME +2.8 problems (p=0.083), HMMT +0.5 (p=0.81); vs concise10 AIME +3.5 (p=0.024).
+Pre-recovery: t10_P75late60_attrbig 0.1872 (1,600-trace attribution beats 240-trace 0.1887).
+27B teacher pool traces: 4,445, 2,043 correct (MATH-L5 81%, AIME 1-5 81%, AIME 6-15 54%, Omni 4-5.5 44%,
+Omni >= 6 11%), median correct completion 12.2k tokens. Curriculum runs: `trim` (answer-trimmed, max 16k, dgx) and
+`full` (untrimmed, max 12,288, a40), both from the concise20 adapter.
+
+### Nov 9: L60B_R and curriculum results (grader protocol, 4 samples)
+
+10%: L60B_R (attrib_big ranking + 60% keep in layers 26-31, KL 0.1188, the lowest so far) does not beat P75_R on
+the benchmarks. AIME 0.113 (-1.0 problems vs submitted c10, p=0.63; truncated 194/240), HMMT 0.100 (+0.8, p=0.50).
+P75_R stays the 10% pick (AIME 0.175, HMMT 0.092). Lower KL again failed to predict accuracy.
+
+Truncated P75_R AIME samples (180): only 10 loop (a 12-gram repeated 5+ times in the last 6k characters), and only 26
+contain the gold answer in the first 80% of the text. The 10% model is not over-checking a found answer, so
+"stop earlier" methods (trimming, direction edits) are not the lever there; concise10 confirmed this (fewer
+truncations, no accuracy gain). Next: longer recovery (400 min vs 100), with and without the 27B traces
+(P75_R400, P75_R400X, L60B_R400; jobs 379041/379042).
+
+20% curriculum (from the concise20 adapter, CE on correct 27B traces, staged by the 20% student's pass rate):
+| run | stage | AIME | vs concise20 | trunc | HMMT | vs concise20 |
+| full (max 12,288) | 1 (907 traces, 56 steps) | 0.583 | -1.0, p=0.71 | 94 | 0.392 | -1.0, p=0.51 |
+| full | 2 (+74 traces, 4 steps) | 0.6125 | +0.8, p=0.78 | 86 | 0.433 | +0.2, p=1.0 |
+| trim (16k, cut at first answer statement) | 1 (1,262) | 0.513 | -5.2, p=0.009 | 77 | 0.342 | -2.5, p=0.05 |
+| trim | 2 (294) | 0.488 | -6.8, p=0.002 | 65 | 0.300 | -3.8, p=0.01 |
+Trimming the teacher's traces teaches early stopping, not better reasoning: accuracy falls with truncation, and gets
+worse with each stage, so the trim run is dropped. The full run has almost no hard data (stage 3: 21 traces; 1,041
+correct teacher traces were longer than 12,288 tokens) and is level with concise20.
+
+Packaging (staged under 24B4238/_next/, not yet a week folder):
+- 20%: frozen Week08 code with distill.py rewritten as staged training that reproduces the evaluated chain
+  (KL r8 alpha 16 lr 2e-4 100 steps, then concise CE lr 5e-5 60 steps, then optional curriculum stages 1-2), fixing
+  the frozen ALPHA = 32 mismatch. Bundles concise_traces.pt and curriculum_stage{1,2}.pt. Check: scripts/pack20.py
+  (job 379043).
+- 10%: frozen Week08 code plus the pruning path from tenpct_submission, with keep 0.75 / k 4 / act score as defaults
+  and recovery STEPS = 177 (P75_R). Bundled calib_tokens.bin equals the first 262,144 tokens of
+  calib/thinking_traces.pt used for the P75 build. Check: end-to-end compress (job 379045).
+
+Nov 9 evening. 20% stage 3 (full): AIME 0.592 (-0.5 vs concise20), HMMT 0.417 (-0.2); trim stage 3: AIME 0.471
+(p=0.001), HMMT 0.300. No curriculum stage beats concise20 and the full runs truncate more (86-96 vs 69), so the 20%
+pick is concise20 and the package has CURRICULUM = False.
+Package checks: 20% pack (concise20 state into e20_r3 with the package's adapter.py) is 19.99%, KL 0.03133 (evaluated
+0.0313); 24 of 723 tensors differ from the merge-script restore by at most 3.7e-3 relative (bf16 merge order).
+10%: the package decompressor reproduces the evaluated P75_R restore bit for bit (723/723 tensors); a from-scratch
+compress.py run gives 9.96% and KL 0.1243 (evaluated P75_R 0.1214; GPU nondeterminism in GPTQ/recovery).
+Longer 10% recovery (400 min): KL P75_R400 0.1090 (705 steps), P75_R400X (+27B traces) 0.1085 (630 steps),
+L60B_R400 0.1068 (706 steps), vs 0.1214 / 0.1188 at 100 min. AIME/HMMT jobs 379603-379608.
+
+### Nov 9: PV-style rounds for 10% (PV-Tuning, Malinovskii et al. arXiv:2405.14852, adapted)
+Continuous step: full-weight KL distillation of the restored P75_R (quantized weights + merged adapter), every
+decoder-layer parameter trainable, FSDP2 over 4 GPUs (fp32 master + AdamW sharded, bf16 compute), 400 steps x 16
+sequences of the bf16 MetaMathQA-train traces (scripts/pv/ft_full.py). Discrete step: fresh GPTQ/LDLQ trellis
+quantization of the trained weights with the P75 settings (staged package quantizer), then the usual recovery at
+100 and 400 min (scripts/pv/run_pv.sh). Differs from PV-Tuning's V-step, which moves a trust-region subset of
+codes; here the projection is a Hessian-weighted re-quantization from a point that already lies on the codes.
+Arms: PV1a lr 1e-5 (dgx, 379632), PV1b lr 3e-6 (l40, 379633). Also: layer-drop scan (379622), 20% 600-step KL
+recovery + concise (379616).
+
+Layer-drop scan (bf16, KL on 32k held-out trace tokens, scripts/prune/layer_drop_scan.py, job 379622):
+single-layer drop KL ranges 0.034 (L25) to 0.15 (L14) in the middle, 0.97 for L31 and 7.9 for L0. Greedy
+multi-drops: 2 layers [25, 28] 0.078, 3 layers 0.130, 4 layers 0.166, 6 layers 0.302. Each dropped layer frees
+~3% of decoder bytes, i.e. about +0.05 b/w for the rest. Between our 10% (1.6 b/w, pre-recovery KL ~0.2) and 20%
+(3.2 b/w, ~0.027) builds, KL falls ~0.11 per b/w, so one dropped layer buys roughly 0.005-0.01 KL back and costs
+>= 0.034. Depth pruning is not worth it at 10%; not pursued.
+
+### Nov 9: 10% from the 20% model ("work backwards", user's direction)
+KL-knapsack allocation (scripts/prune/option_kl.py idea) dropped before running; its builds (379636) cancelled.
+The quantizer keeps an unused per-layer rate override (plan "keep" = all neurons + "k", or "qkv_k").
+Start = concise20 restored by the 20% package (pkg/c20_concise20_hf; fp32 A_log/norm kept), recovery teacher bf16:
+- F20A (379639): P75 10% recipe directly on concise20, recovery 100 and 400 min.
+- F20B (379640): concise20 -> ~14% (MLP 75% @ 3.0 b/w, qkv 2.5, ECSQ rates x1.4) + 100-min recovery -> P75 recipe,
+  recovery 100 and 400 min (gradual compression with recovery between steps; Zhu & Gupta 2017, teacher-assistant
+  distillation arXiv:1902.03393).
+Compare with P75_R / P75_R400 (same recipe from bf16).
+
+Nov 9 19:15. 400-min recovery AIME (grader, 4 samples): P75_R400X (bf16 + 27B traces, 630 steps) 0.2375, +3.8
+problems vs P75_R (p=0.021), +6.5 vs submitted c10 (p=0.001), truncated 172/240 -> new best 10%. L60B_R400 (KL
+0.1068, the lowest) 0.121, -3.2 vs P75_R (p=0.095), truncated 200: the attribution/late-60 pruning loses on AIME
+again despite lower KL; dropped. Next: continue R400X 215 min from its state at half the peak lr, with 4096 and
+8192-token windows (R400Xc, R400Xc8k, job 379688); PV1a/PV1b resubmitted to start from P75_R400X.
+P75_R400 (bf16 traces only, 705 steps): AIME 0.2083, +2.0 vs P75_R (p=0.17), +4.8 vs c10 (p=0.03), truncated 173.
+
+### Nov 10 morning: overnight 10% results (vs P75_R400X: AIME 0.2375, HMMT 0.117)
+| model | KL | AIME | vs R400X | HMMT |
+| R400Xc (R400X + 215 min, 4k windows) | 0.1062 | 0.204 | -2.0, p=0.12 | 0.117 |
+| R400Xc8k (+215 min, 8k windows) | 0.1068 | 0.2125 | -1.5, p=0.24 | 0.150 (+1.0, p=0.49) |
+| PV1b_R (full-weight FT lr 3e-6 -> requant -> 100-min recovery) | 0.1171 | 0.175 | -3.8, p=0.008 | 0.092 |
+| F20A_R (P75 recipe on concise20, 100 min) | 0.1364 | 0.133 | -6.2, p<0.001 | 0.067 |
+| F20A_R400 | 0.1219 | 0.1625 | -4.5, p=0.002 | 0.092 |
+| F20B_R (20% -> 13.7% -> 10%, 100 min) | 0.1656 | 0.050 | -11.2 | 0.050 |
+| F20B_R400 | 0.1482 | 0.083 | -9.2 | pending |
+- Continuing R400X's recovery saturates (KL 0.1085 -> 0.106) with no benchmark gain; R400X stays best.
+- PV-style round: continuous FT moved KL 0.1085 -> 0.1032, re-quantization lost it (0.158 before recovery vs
+  0.195 for P75 from bf16), recovered to 0.117 (100 min) / 0.109 (400 min), AIME worse. The re-projection does not
+  keep the trained change. PV1a (lr 1e-5) crashed: NCCL barrier timeout while rank 0 wrote the checkpoint (fixed:
+  2 h process-group timeout).
+- From the 20% model: worse at every point (double quantization: 0.216 pre-recovery vs 0.195 from bf16), and the
+  gradual path is worst (two quantization steps). Not pursued.
+- Size headroom: the grader divides by 8.0585 GiB (8,652.7 MB), not our 8,411.5 MB text-tower bytes, so the 10%
+  limit is 865.3 MB (P75 builds 837.4 MB, +27.9 MB free) and 20% is 1,730.5 MB (concise20 1,681.4 MB, +49.1 MB).
+  Next: rank-24 adapter with the R400X recipe, 400 and 600 min (job above).
+20%: r20long (600-step KL recovery) KL 0.0172 (submitted adapter 100 steps: see above), + concise CE 0.0267 (concise20
+0.0313); AIME/HMMT running.
+
+### Nov 11: adapter-rank results and confirmation runs
+Sizes by the grader's measure (bytes / 2^30 / 8.0585): rank-24 10% builds 853,617,580 B = 9.87%; rank-16 20% build
+1,697,679,268 B = 19.62%.
+10% (AIME / HMMT, 4 samples): P75_R400X 0.2375 / 0.117; R24X400 0.2167 / 0.133; R24X600 (KL 0.1033) 0.2167 / 0.125;
+R24A400 (all 27B traces, KL 0.1060) 0.2292 / 0.100; R400Xc8k 0.2125 / 0.150; PV1b_R400 HMMT 0.083. No difference
+vs R400X reaches p < 0.39: a plateau, and R400X's 0.2375 is the maximum of several noisy arms.
+20% (AIME / HMMT): concise20 0.600 / 0.425; concise20long (600-step KL + concise) 0.6167 / 0.475; concise20r16 (rank
+16) 0.5875 / 0.5167 (+2.8 HMMT, p=0.053; truncated 61, 41); r20long_kl 0.5833 / 0.350; r20r16_kl 0.6125 / 0.400;
+bf16 0.6583 / 0.5167. The concise stage matters more on HMMT than the extra KL steps.
+Confirmation: seed 1, 8 samples per problem, tag g_conf_*, on R400X, R24X600, R24A400, R400Xc8k, concise20,
+concise20long, concise20r16, bf16. Fresh seed so the pick is not made on the data that shortlisted it.
+
+### Nov 11: 10% from the 40% checkpoint, and 50% / 60% pruning through recovery
+All with the R400X recipe (rank 16, 400 min, bf16 + 27B traces, seed 1), AIME + HMMT in the same job:
+- F40_R400X: P75 settings applied to the submitted 40% model (w07_c40_sub01_hf) instead of bf16.
+- P50_R400X, P60_R400X: uniform 50% @ 3.0 b/w and 60% @ 2.5 b/w. Until now these were judged only on pre-recovery
+  KL (0.2613, 0.2199 vs 0.1952 for 75%), never after recovery.
+Compare with P75_R400X (AIME 14.25/60, HMMT 3.5/30). bf16 confirmation moved to interactive at 4 samples, seed 1.
+
+### Nov 11 evening: confirmation (seed 1, 8 samples; bf16 4 samples) and pooled with seed 0 (4 samples)
+| model | AIME conf | HMMT conf | AIME pooled | HMMT pooled | total /90 |
+| 10% P75_R400X | 13.00 | 3.25 | 13.42 | 3.33 | 16.75 |
+| 10% R24X600 (rank 24, 9.87%) | 14.12 | 3.50 | 13.75 | 3.58 | 17.33 |
+| 10% R24A400 | 12.00 | 3.38 | 12.58 | 3.25 | 15.83 |
+| 10% R400Xc8k | 12.62 | 3.62 | 12.67 | 3.92 | 16.58 |
+| 20% concise20 | 36.12 | 13.75 | 36.08 | 13.42 | 49.50 |
+| 20% concise20long | 36.88 | 14.00 | 36.92 | 14.08 | 51.00 |
+| 20% concise20r16 | 35.88 | 14.00 | 35.67 | 14.50 | 50.17 |
+| bf16 | 37.50 | 15.00 | 38.50 | 15.25 | 53.75 |
+No confirmation difference is significant (all p > 0.27). R400X's seed-0 lead does not repeat (14.25 -> 13.00): the
+10% finalists are tied at ~13-14 AIME. 20% pick: concise20long (best pooled total, same rank-8 size 19.43% as
+concise20, 2.75 problems /90 below bf16). The 20% package now trains its KL stage for 600 steps (was 100).
+Recovered P50_R400X KL 0.1415, P60_R400X 0.1229 (P75_R400X 0.1085); F40 pre-recovery KL 0.1963 (P75 from bf16 0.1952).
+
+### Nov 11: greedy-decoding evals (user request)
+`evaluate_math500_vllm.py --greedy`: temperature 0, 1 sample, with the grader's prompt, 32,000-token limit and presence
+penalty 1.5 kept (top-p/top-k dropped). The grader protocol now also covers MATH-500 (same stratified draw, grader
+prompt, grader's math_verify matcher). Tags gr_*.
+- AIME + HMMT (job 381921, dgx 4 GPUs): bf16, concise20long, concise20r16, concise20, cur20_full_s2, r20r16_kl,
+  c20 (submitted 20%).
+- MATH-500, all 500 problems (job 381922, l40 4 GPUs): bf16, concise20long, concise20r16, concise20.
+
+### Nov 11 evening: 10% adapter soup and recovery on long bf16 self-traces
+- Soup (scripts/tenpct/soup.py; uniform model soup, Wortsman et al. arXiv:2203.05482): mean effective weight of the
+  four tied finalists (P75_R400X, R24X600, R24A400, R400Xc8k; same P75_act base), gains averaged, remainder
+  truncated by SVD to rank 16 (SOUP16, 9.68%) and rank 24 (SOUP24, 9.87%); free params averaged. Job 381929 evaluates
+  each at seed 0 x4 and seed 1 x8 (same as the finalists' 12 samples).
+- Long bf16 self-traces: Qwen3.5-4B, grader prompt and sampling, 32k tokens, 2 samples on the 4,445-problem pool
+  (gen_pool.py --queue, 6 jobs / 32 GPUs: 381930-381935). Recovery LS4k / LS8k (job 381936, after generation):
+  R400X recipe with these traces added, 4096 or 8192-token windows; all finished traces kept (KL target is bf16).
+Greedy MATH-500 (all 500, grader prompt and matcher): bf16 0.966 (483, truncated 13), concise20long 0.970 (485, 1),
+concise20 0.968 (484, 1), concise20r16 0.962 (481, 0). All within 2 problems of bf16 (paired, n.s.); MATH-500 is
+saturated for these models and does not separate them. Level 5: bf16 .910, long .933, concise20 .918, r16 .910.
+21:00 Nov 11. Heavier pruning after the full R400X recovery (AIME, seed 0 x4): P50_R400X 0.100 (6.0/60, -8.2 vs
+P75_R400X, p<0.001, truncated 192); P60_R400X 0.158 (9.5/60, -4.8, p=0.003, truncated 188). The pre-recovery KL
+ranking (75% < 60% < 50%) holds after recovery and on AIME; 75% kept stays the right amount of MLP pruning.
+Generation of bf16 long traces: 44/170 chunks after ~2 h on the two l40 jobs (dgx and interactive jobs still queued).
+HMMT (seed 0 x4): P50_R400X 0.067 (-1.5 vs P75_R400X), P60_R400X 0.083 (-1.0); confirms AIME. Soup KL: SOUP24 0.1049,
+SOUP16 0.1061 (members 0.1033-0.1085; rank-24 SVD keeps 99.9% of the residual energy, rank 16 93%).
+Generation stopped at 105/170 chunks (2 samples x 40 problems each; l40 jobs only, 5 h cap); unused dgx/interactive generation jobs cancelled.
+Nov 12 00:40. F40_R400X (P75 recipe on the 40% checkpoint, R400X recovery): KL 0.1086, AIME 0.204 (12.25/60; -2.0 vs
+P75_R400X p=0.12, -0.2 vs P75_R400), HMMT 0.108 (3.25/30, -0.2). Inside the tied group of 10% finalists (pooled
+13-14 AIME); starting from the 40% model instead of bf16 changes nothing, as its KL 0.0012 to bf16 predicts.
+
+Nov 12 01:30. Greedy (1 sample, grader prompt/limit/presence penalty) AIME /60, HMMT /30, total /90:
+bf16 40 / 21 / 61; concise20 40 / 18 / 58; concise20long 42 / 14 / 56; concise20r16 40 / 15 / 55; cur20_full_s2 36 / 14
+/ 50; r20r16_kl 35 / 15 / 50; c20 (submitted) HMMT 12, AIME pending. One sample per problem: only c20 (HMMT -9,
+p=0.004) and concise20long/cur20_full_s2 on HMMT (-7, p~0.04) differ from bf16 at p<0.05. Greedy bf16 HMMT (0.70) is far
+above its sampled score (0.517), so greedy and sampled rankings need not agree; the grader samples at T=1.
+Soup AIME (seed 0 x4): SOUP24 0.2333 (-0.2 vs P75_R400X), SOUP16 0.2167 (-1.2); confirmation runs pending.
+LS4k/LS8k recovery: long windows make steps ~3x slower (40 steps in 63 min), so 400 min will give ~250 steps vs 630.
+c20 greedy AIME: 34/60
+
+Nov 12 02:00. Final packaging:
+- 10% package (24B4238/_next/Compression_10): recovery now the P75_R400X recipe (630 steps; traces = bf16
+  MetaMathQA + 27B stages 1-3, each shuffled then mixed, seed 1, as recover.py did); 27B stage files bundled;
+  README updated (pruning, 8 h compress). 20% package: concise20long (600-step KL + concise).
+- e2e compress-from-scratch of both packages: job 382293 (dgx, 2 GPUs). eval.sh dry runs with the final checkpoints
+  (t10_P75_R400X, pkg/c20_long): 382296, 382297.
+
+Nov 12 07:30. End-to-end compress from scratch with the staged packages (l40, job 382334; 4.5 h on L40):
+- 10%: 837,381,736 B (9.96% nl_size, 9.68% grader), KL 0.10851 vs evaluated P75_R400X 0.1085.
+- 20%: KL 0.02709 vs evaluated concise20long 0.0267 (packed 0.02674).
+Both packages reproduce their evaluated models (differences = GPU nondeterminism in GPTQ and training).
+Long-trace recovery (~280 steps in 400 min): LS4k KL 0.1093, LS8k 0.1141; AIME/HMMT running.
+Nov 12 11:00. Long-trace recovery AIME (seed 0 x4): LS4k 0.196 (-2.5 vs P75_R400X, p=0.09), LS8k 0.200 (-2.2, p=0.12):
+fewer steps (~280) and no gain from the in-distribution long traces; dropped.
+Soup AIME confirmation (seed 1 x8): SOUP16 0.2479 (+1.9 vs P75_R400X 0.2167, p=0.17), SOUP24 0.2167 (+0.0);
+pooled 12 samples AIME: SOUP16 14.25, R24X600 13.75, R400X 13.42, SOUP24 13.33. HMMT confirmation pending.
+HMMT (seed 0 x4): LS4k 0.142 (+0.8 vs P75_R400X, p=0.63), LS8k 0.083 (-1.0). Totals /90: LS4k 16.0, LS8k 14.5 vs R400X 17.75 (seed 0); long-trace recovery not adopted.
+
+Nov 12 13:30. Final 10% comparison, 12 samples per problem pooled (seed 0 x4 + seed 1 x8), paired test on all 90:
+| model | AIME /60 | HMMT /30 | total /90 | vs P75_R400X |
+| SOUP16 (uniform soup of 4 finalists, rank 16, 9.68%) | 14.25 | 3.83 | 18.08 | +1.33, p=0.24 |
+| R24X600 (rank 24, 9.87%) | 13.75 | 3.58 | 17.33 | +0.58, p=0.60 |
+| SOUP24 (9.87%) | 13.33 | 3.83 | 17.17 | +0.42, p=0.76 |
+| P75_R400X (9.68%) | 13.42 | 3.33 | 16.75 | - |
+| R400Xc8k | 12.67 | 3.92 | 16.58 | -0.17 |
+| R24A400 | 12.58 | 3.25 | 15.83 | -0.92 |
+SOUP16 is best on AIME and on the total, at the same size as P75_R400X; not significant.
+
+### Nov 12 afternoon: MATH-500 for the 10% finalists; goal now "10% as close to bf16 as possible"
+Greedy MATH-500 (all 500): bf16 0.966 (13 truncated), P75_R400X 0.758 (84), SOUP16 0.742 (92; -8 vs R400X, p=0.39).
+SOUP16's AIME/HMMT lead does not carry over, so it does not consistently beat P75_R400X; P75_R400X stays packaged.
+Failure analysis of P75_R400X greedy MATH-500: 84 truncated (73 end in a repeated 10-gram loop, 38 contain the gold
+answer in their first half; by level 1/3/10/26/44 for L1-L5) and 40 finished-but-wrong (bf16 7). So ~70 of the 104
+lost problems are non-termination, half of them after the answer was already found.
+Next (running): concise stage on P75_R400X (CE on trimmed traces, 60 steps; C10a lr 2.5e-5, C10b lr 5e-5), job
+382740; sampled (grader, 4 samples) MATH-500 for bf16, P75_R400X, concise20long, SOUP16, job 382741, since greedy
+amplifies loops and the grader samples at T=1.
+C10b greedy MATH-500: 0.786 (+14 vs P75_R400X 0.758, p=0.15), truncated 20 (was 84).
+Greedy MATH-500: C10a (lr 2.5e-5) 0.762 (+2, truncated 39); C10s (concise on SOUP16, lr 2.5e-5) 0.802 (+22 vs
+P75_R400X, p=0.009; +30 vs SOUP16; truncated 40). First 10% result significantly above P75_R400X on any benchmark.
+HMMT (seed 0 x4): C10a 0.067 (-1.5 vs P75_R400X), C10b 0.083 (-1.0); truncated 43 / 30 of 120 (was 96).
+Note: the TA sample set (eval.sh, CS6013_sample_math_format_dataset) has MATH level 2-3 style problems (divisor
+sum of 100, sum of prime factors), so MATH-500 may track the hidden benchmark better than AIME/HMMT.
+Next: C10sb (SOUP16 + concise lr 5e-5, 60 steps) and C10sc (lr 5e-5, 120 steps).
+Packaging for a soup-based winner: 24B4238/_next/Compression_10/Submission02 (Submission01 = verified P75_R400X
+package, untouched). compression/recover.py generalized to per-run configs (rank, lrs, max_len, steps, seed, traces,
+loss kl|ce, init state); compression/soup.py (uniform soup + SVD refit); __init__.py trains the four members with their
+evaluated step counts (R400X 630, R24X600 940, R24A400 560, R400Xc8k 258 from R400X), soups to rank 16, then the
+concise CE stage (C10s settings: lr 2.5e-5, 60 steps). Bundles all 27B traces and the concise traces (145 MB total).
+Compress from scratch started speculatively (job 382954, CS6013_KEEP_SOUP=1 keeps the soup state for re-testing other
+concise settings).
+Nov 12 18:00. Sampled MATH-500 (grader, 4 samples, all 500): bf16 0.9650 (45/2000 truncated); concise20long 0.9655
+(+0.2 problems, 24 truncated) -- the 20% model equals bf16 on MATH-500 under the grader's own sampling.
+C10s HMMT (seed 0 x4): 0.133 (4.0/30; +0.5 vs P75_R400X and SOUP16), truncated 66/120 (was 96): unlike C10a/C10b,
+the soup-based concise model does not lose on HMMT.
+C10b AIME (seed 0 x4):  acc 0.1500 delta -0.0875 (-5.2 problems) p=0.001 truncated 77/240
+AIME (seed 0 x4): aime2425_g_t10_C10a: acc 0.1792 delta -0.0583 (-3.5 problems) p=0.049 truncated 110/240;aime2425_g_t10_C10s: acc 0.1833 delta -0.0542 (-3.2 problems) p=0.017 truncated 137/240;
+Greedy MATH-500 C10sb (SOUP16 + concise lr 5e-5, 60 steps): 0.772 (+7 vs P75_R400X; truncated 21); below C10s 0.802.
+Nov 12 21:15. Sampled MATH-500 (grader: T=1, top-p .95, top-k 20, presence 1.5; 4 samples; all 500):
+bf16 0.965 (45/2000 truncated); P75_R400X 0.798 (294); SOUP16 0.805 (278); C10b 0.7075 (82).
+Reversal: under the grader's sampling the 10% models score ~4-6 points HIGHER than greedy (greedy loops), and the
+concise stage HURTS (C10b -9 points vs P75_R400X) by cutting reasoning short. The greedy MATH-500 gain of the concise
+arms was an artifact of greedy looping. Grader-protocol evidence now favours the non-concise models; SOUP16 leads.
+Decision (21:30): 10% pick -> SOUP16 (no concise stage); leads on AIME and HMMT (12 samples) and sampled MATH-500
+under the grader's protocol. Submission02 switched to soup-only (CONCISE = None), README updated; strong concise
+arms C10sb/C10sc cancelled. eval.sh dry run on t10_SOUP16 with Submission02 code submitted. The running e2e (382954)
+uses the old code and will fail at its concise stage (trace file removed) after saving the soup state, which is what
+gets verified against SOUP16.
+Next: rejection-sampling fine-tune (RFT) of SOUP16 on its own correct, finished answers at the grader's sampling on the
+curriculum pool (generation jobs 383186-383189; training/eval job after the two l40 generation jobs): RFTa lr 2.5e-5,
+RFTb lr 1e-5, 60 CE steps from the SOUP16 state; eval sampled MATH-500, AIME, HMMT.
+Sampled MATH-500: C10a (mild concise on P75_R400X)  acc 0.7730 delta -0.0250 (-12.5 problems) p=0.003 truncated 135/2000
+RFT (383190) now depends only on the running a40 generation job 383239 (l40 generation jobs never started).
+Sampled MATH-500: C10s (concise on SOUP16)  acc 0.7900 delta -0.0150 (-7.5 problems) p=0.088 truncated 171/2000 vs SOUP16. Concise stage rejected for 10%.
+RFT traces: [rft] 2640 completions, 1718 finished, 1432 correct+finished, median 7592 tokens, 817 problems. RFT jobs split to a40: 383408 (RFTa), 383409 (RFTb).
+10% SOUP16: checkpoint tensors 1504.4 MB; int8 adapter factors 32.5 MB -> entropy bound 29.1 MB (saves 3.4 MB = 0.22% of the checkpoint); fp16 adapter parts 6.3 MB
+20% concise20long: checkpoint tensors 2348.5 MB; int8 adapter factors 16.2 MB -> entropy bound 15.4 MB (saves 0.9 MB = 0.04% of the checkpoint); fp16 adapter parts 2.3 MB
+RFTa AIME (seed 0 x4): 0.192 (11.5/60), -1.5 vs SOUP16 seed-0 (13.0, p=0.42), truncated 162/240 (SOUP16 173).
+RFTb AIME (seed 0 x4): 0.204 (12.25/60), -0.8 vs SOUP16 seed-0 (p=0.70), truncated 159/240.
+Nov 13 09:40: e2e soup state saved (residual 0.0700, same as SOUP16); verification job (pack + KL vs 0.1061) submitted.
+{"student": "/home/rethinkingai-self/24b4238/cs6013_work/pkg/e2e10soup_hf", "tokens": 65504, "kl": 0.10639, "top1_agree": 0.9038, "nll_student": 0.7249, "nll_teacher": 0.664}
+
+### Nov 13 12:30: RFT results (final experiment)
+Sampled MATH-500 (grader, 4 samples): SOUP16 0.805 (278 truncated); RFTa 0.8235 (+9.2 problems, p=0.016; 209 truncated);
+RFTb 0.804 (-0.5). AIME (seed 0 x4): RFTa 11.5 (-1.5 vs SOUP16 13.0, p=0.42), RFTb 12.25. HMMT: RFTa 4.75 (+1.2, p=0.24),
+RFTb 3.0. RFTa = SOUP16 + 60 CE steps (lr 2.5e-5) on its own 1,432 correct, finished grader-sampled answers on the
+curriculum pool (rejection-sampling fine-tuning, Yuan et al. arXiv:2308.01825; STaR arXiv:2203.14465).
+Decision: final 10% pick -> RFTa (significant MATH-500 gain, fewer truncations, AIME loss within noise).
+Packaging: Submission02 FINAL_STAGE = RFT (rft_traces.pt bundled, 58 MB); verification job 383779 (RFT stage from the e2e soup state with package code); eval.sh dry run on t10_RFTa 383783.
+
+### Nov 13 12:45: final run, pre-midterm settings (user request)
+Greedy (temperature 0, top-p 1, no top-k, no presence penalty), 1 sample, course-harness prompt ("ours" protocol),
+thinking on, 32,768 new tokens. Models: bf16; 20% = pkg/c20_long_hf (package restore of concise20long); 10% =
+t10_RFTa_hf. Datasets: MATH-500 (all 500), AIME 2024+2025, HMMT Feb 2025, HMMT Nov 2025 (added:
+MathArena/hmmt_nov_2025, 30 problems, math_verify grading as HMMT Feb). Tags fin_*. Jobs 383801, 383802.
+RFTa package verification (383779): RFT stage from the from-scratch soup state with Submission02 code -> KL 0.11425 vs evaluated t10_RFTa 0.11636; 837,381,736 B (9.68% grader). eval.sh dry run on t10_RFTa: ok, size_frac 0.0968. 10% package verified.
+Nov 13 15:30. TA evaluator repo (~/CS6013Fall_ProjectEval, branch public-release) is current: no upstream commits since
+2026-09-11. Its settings (configs/eval_config.yaml): instruction "Answer the following mathematics problem... keep the
+reasoning concise... \boxed{X} exactly once", user message only (no system prompt), temperature 1.0, top-p 0.95,
+top-k 20, min-p 0, presence penalty 1.5, repetition 1.0, max_new_tokens 32000, enable_thinking true, seed 42.
+These are exactly our --protocol grader settings (scripts/concise/grader_settings.py), except per-request seed.
+Added grader-protocol HMMT Nov 2025 runs (4 samples) for bf16, concise20long, t10_RFTa.
+
+### Nov 13 evening: EndTerm packaging (final)
+- 20%: concise20long -> 24B4238/EndTerm/Compression_20/Submission01 (from _next/Compression_20/Submission01);
+  HF staging ~/cs6013_work/hf_upload/24B4238-EndTerm-Compression20-Submission01 (pkg/c20_long).
+- 10%: RFTa -> 24B4238/EndTerm/Compression_10/Submission01 (from _next/Compression_10/Submission02);
+  HF staging ~/cs6013_work/hf_upload/24B4238-EndTerm-Compression10-Submission01 (nl/t10_RFTa).
+- ~/CS6013Fall_ProjectEval/eval_endterm.sh = eval_midsem.sh with the label EndTerm; local dry runs in
+  eval_par_endterm_{10,20} (staged repo + staged checkpoint, Slack off). Tensor check vs evaluated models: job 384109.
+
+== greedy settings
+model                 MATH-500              AIME 24+25             HMMT Feb 25             HMMT Nov 25
+bf16     0.820 (410.0/500) tr 21%   0.500 ( 30.0/60 ) tr 52%   0.367 ( 11.0/30 ) tr 67%   0.300 (  9.0/30 ) tr 77%
+20%      0.910 (455.0/500) tr  5%   0.550 ( 33.0/60 ) tr 40%   0.500 ( 15.0/30 ) tr 43%   0.500 ( 15.0/30 ) tr 43%
+10%      0.738 (369.0/500) tr 20%   0.167 ( 10.0/60 ) tr 77%   0.100 (  3.0/30 ) tr 77%   0.067 (  2.0/30 ) tr 67%
+
+== TA settings
+model                 MATH-500              AIME 24+25             HMMT Feb 25             HMMT Nov 25
+bf16     0.965 (482.5/500) tr  2%   0.642 ( 38.5/60 ) tr 34%   0.508 ( 15.2/30 ) tr 47%   0.525 ( 15.8/30 ) tr 45%
+20%      0.966 (482.8/500) tr  1%   0.615 ( 36.9/60 ) tr 32%   0.469 ( 14.1/30 ) tr 42%   0.475 ( 14.2/30 ) tr 39%
+10%      0.824 (411.8/500) tr 10%   0.192 ( 11.5/60 ) tr 68%   0.158 (  4.8/30 ) tr 56%   0.092 (  2.8/30 ) tr 68%
+
+(TA rows pool every grader-protocol sample available: 4-12 per problem.)
+EndTerm eval_endterm.sh dry runs: 0.5,1.0,1,2,0.194325,ok (20%), 0.5,1.0,1,2,0.096776,ok (10%). Tensor check: 723/723 identical for both. Submission script: scripts/submit_endterm.py (user runs with --execute).
+
+### Nov 13 19:30: second RFT round (user decision)
+Generation: RFTa on the curriculum pool, grader sampling, 2 samples, 32k (jobs in curriculum/rfta_self_genjobs.txt, 4 h
+cap). Training jobs start 4 h 10 min later (they cancel any generation still queued): RFT2a = RFTa + 60 CE steps on
+round-2 correct answers; RFT2b = SOUP16 + 60 CE steps on round-1 + round-2 correct answers. Eval: sampled MATH-500,
+AIME, HMMT Feb (grader, 4 samples) vs RFTa. Switch only on a clear win.
+Nov 13: second RFT round cancelled by the user before any job ran (generation 384210-384216, training 384218-384219). Final: 20% concise20long, 10% RFTa.
+Nov 13: second RFT round resumed by the user (generation: 384232 384233  384234 384235 384236 384237; training begins 2026-11-13T23:19:51).
+
+### Nov 14 07:30: second RFT round results
+Round-2 data: 2,480 RFTa completions, 1,809 finished, 1,402 correct+finished (median 6,527 tokens); combined with
+round 1: 2,834. TA settings, 4 samples, vs RFTa:
+| model | MATH-500 | AIME /60 | HMMT Feb /30 | MATH-500 truncated /2000 | KL |
+| RFTa | 0.8235 | 11.5 | 4.75 | 209 | 0.116 |
+| RFT2a (RFTa + round 2) | 0.8225 (-0.5) | 12.75 (+1.2, p=0.49) | 4.5 (-0.2) | 131 | 0.146 |
+| RFT2b (SOUP16 + rounds 1+2) | 0.8235 (0) | 15.75 (+4.2, p=0.011) | 4.25 (-0.5, p=0.75) | 161 | 0.125 |
+RFT2b: best 10% AIME so far, MATH-500 unchanged, HMMT within noise. Staged as 24B4238/_next/Compression_10/Submission03
+(FINAL_STAGE traces = rft_traces_r1.pt + rft_traces_r2.pt as one logical file, loader concatenates parts in order);
+verification job 384634; HF staging ~/cs6013_work/hf_upload_rft2b/24B4238-EndTerm-Compression10-Submission01.
+Nov 14: switched the 10% EndTerm submission to RFT2b (user decision). Package verification: split traces == combined
+(2,834), rebuilt KL 0.1210 vs evaluated 0.1255, 9.68%. EndTerm/Compression_10/Submission01 = Submission03; HF staging
+replaced with t10_RFT2b (RFTa backups: _next/Compression_10/Submission02, ~/cs6013_work/hf_upload_rfta/). Tensor check
+384674, eval_endterm dry run 384675.
+
+## 2026-11-15 -- 10% tier: attention-head pruning and per-layer budgets from per-layer KL (user's direction)
+
+Idea: do for attention what worked for the MLP (keep fewer units at more bits), and choose the kept fraction per
+layer from measured KL, the way the 20% rates were allocated from KL sensitivity before the midterm.
+Per-layer KL = KL(bf16 || bf16 with only that layer's component taken from a uniform single-option build), held-out
+trace tokens (`scripts/prune/option_kl.py`); equal-cost menus, so the per-layer argmin is optimal under additive
+damage (`scripts/prune/layer_plan.py`).
+
+Attention units (Qwen3.5-4B): 24 DeltaNet layers, 16 key heads x 128, 32 value heads x 128 (key head j feeds value
+heads 2j, 2j+1); 8 full-attention layers (3, 7, ..., 31), 16 query heads x 256 with output gate, 4 KV heads.
+Quantizer (`tenpct_submission/compression/quantize.py`, CS6013_ATTN_*): drops key groups (q,k rows + 2 value heads:
+v/z/a/b rows, out_proj columns) or value heads; query heads (q_proj 512 rows incl. gate, o_proj 256 columns) or
+KV groups; out_proj/o_proj least-squares refit on kept inputs; kept tensors at base rate / kept fraction; per-tensor
+keep masks, decompressor unchanged. Checked: pruned-row layout == masking the heads, max |logit diff| 0.0 in all
+four unit modes.
+
+Error ceiling of the P75 build (8 held-out sequences, `scripts/prune/attn_scan.py` part A): base KL 0.213;
+put back to bf16: all attention 0.141 (34% of the error; DeltaNet 0.154, full attention 0.197), MLP 0.081 (62%),
+embedding 0.201. Attention is about a third of the 10% model's damage, mostly the DeltaNet layers.
+
+bf16 head ablation (`attn_scan.py` part B, 4 seqs): single head KL, DeltaNet layers median 0.0006-0.0023 (max up to
+0.024), full-attention layers median 0.002-0.012 (L11/L15 most sensitive, L23-31 least).
+Uniform head pruning at bf16 (part C, units ranked by single-head KL, 8 seqs; refit = least-squares out_proj/o_proj):
+
+| kept heads | DeltaNet only | full attn only | both | both, no refit |
+|---|---:|---:|---:|---:|
+| 87.5% | 0.021 | 0.020 | 0.043 | 0.077 |
+| 75% | 0.052 | 0.038 | 0.100 | 0.242 |
+| 62.5% | 0.104 | 0.106 | 0.263 | 0.898 |
+| 50% | 0.192 | 0.189 | 0.568 | 1.68 |
+
+75% by key groups (DeltaNet) 0.057 vs value heads 0.052; full KV groups 0.071 vs query heads 0.038; random 75% heads
+(both) 0.167 vs ranked 0.100. The refit matters a lot (halves the damage), and the ranking is real.
+
+Uniform equal-cost builds (P75 MLP + attention kept fraction f in layers 2-31 at base rate / f, act ranking),
+pre-recovery KL on 65,504 tokens (P75 = 0.1952):
+
+| build | size (text, pre-adapter) | KL | top-1 |
+|---|---:|---:|---:|
+| P75 (attention unpruned) | 798.6 MB | **0.1952** | .867 |
+| A875 (87.5%) | 799.6 MB | 0.2121 | .862 |
+| A75 (75%, key groups / query heads) | 797.0 MB | 0.2549 | .849 |
+| A75v (75%, value heads / KV groups) | 796.3 MB | 0.2532 | .848 |
+| A50 (50%) | 795.7 MB | 0.5214 | .775 |
+| A625 | broken: qkv got trellis k10/V4 (proxy error 0.80); fixed to V=2 for k > 8, not rebuilt | | |
+
+Uniform attention pruning loses at every fraction, unlike the MLP (75% @ 2.0 beat 100% @ 1.5): heads are far less
+redundant than MLP neurons (12.5% of heads cost 0.043 KL at bf16), and attention is only a third of the damage.
+
+Per-layer MLP option KL (equal-cost menu, 16 seqs; `option_kl.py` + `layer_plan.py`): the argmin keeps all neurons
+in layers 2, 5, 12, 13, 15-17 and 30, prunes to 60% in 4 and 26-29, 86% in 19, 75% elsewhere. Additive sum of
+per-layer KL 0.1283 (uniform 75%) -> 0.1242 (-3%). Running: per-layer attention option KL (387673) and the
+MLP-plan build t10_PKL + R400X recovery + AIME/HMMT (387674).
+
+Per-layer attention option KL (16 seqs): pruning helps in a minority of layers, mostly at 87.5% (L2 75%, L4, L5, L15,
+L26, L28-30 at 87.5% with a 5% noise margin); the most sensitive to pruning are full-attention L7, L11, L19, L27 and
+DeltaNet L3/L6. Additive sum 0.0740 (no attention pruning) -> 0.0704 with the plan. bf16 reference: 25% MLP neurons
+pruned with refit cost KL 0.1046, about the same as 25% of all attention heads (0.100).
+Running: t10_PKLA = MLP plan + attention plan (plan_attn_kl.json), same recovery and evals (387813), next to t10_PKL
+(MLP plan only, 387674); compare both with P75_R400X (AIME 14.25/60, HMMT 3.5/30, seed 0).
+
+t10_PKL (per-layer MLP plan, attention unpruned): 798.5 MB (same as P75 798.6 MB), pre-recovery KL **0.1918** vs P75
+0.1952 (-1.7%; additive prediction -3%), top-1 .866 vs .867. Recovery (R400X recipe) running.
+t10_PKLA (MLP plan + attention plan): 795.4 MB, pre-recovery KL **0.1910** (P75 0.1952, PKL 0.1918), top-1 .869
+(best pre-recovery 10% build so far, and 3 MB smaller). Recovery running.
+
+Confound found: P75_R400X reached only 630 steps in 400 min (926 tok/s node); PKL/PKLA on A100 run ~1,750-1,950 tok/s
+(~1,200-1,350 steps). Step-matched controls PKL_R630 / PKLA_R630 (--max-steps 630, same recipe) submitted (389551/2).
+PKL_R400X (A100, ~1,340 steps): 837.3 MB, recovered KL **0.1001** (P75_R400X 0.1085 at 630 steps; R24X600 0.1033;
+SOUP16 0.1061), top-1 .909. AIME/HMMT running.
+PKL_R400X AIME (grader, seed 0 x4): 13.25/60 (truncated 175/240) vs P75_R400X 14.25 (p=0.67), SOUP16 13.00 (p=1.0):
+a tie. Recovered KL 0.1001 (lowest yet) again does not carry over to AIME.
+Recovered KL: PKL_R630 0.1053, PKLA_R630 0.1075 (step-matched; P75_R400X 0.1085), PKLA_R400X 0.1050 (~760 steps, slow node).
+So per-layer MLP plan -0.003 KL at equal steps; the attention plan adds nothing after recovery (+0.002).
+AIME (seed 0 x4) step-matched: PKL_R630 10.75/60 (-3.5 vs P75_R400X 14.25, p=0.07), PKLA_R630 12.00 (-2.25,
+p=0.08). P75_R400X's seed-0 14.25 was a high draw (pooled 13.42), but even against that both plans are lower. At equal
+recovery steps the per-layer budgets do not help on AIME; lower KL again does not carry over.
+
+Final (Nov 15 23:15), grader protocol, seed 0 x4, paired vs P75_R400X (AIME 14.25/60, HMMT 3.50/30; pooled 13.42 / 3.33):
+
+| model | recovery steps | recovered KL | AIME /60 | HMMT /30 |
+|---|---:|---:|---:|---:|
+| P75_R400X (uniform 75% MLP, reference) | 630 | 0.1085 | 14.25 | 3.50 |
+| PKL_R630 (per-layer MLP plan) | 630 | 0.1053 | 10.75 (p=0.07) | 3.25 |
+| PKLA_R630 (+ per-layer attention plan) | 630 | 0.1075 | 12.00 (p=0.08) | 2.75 |
+| PKLA_R400X | ~760 | 0.1050 | 12.75 (p=0.43) | 3.25 |
+| PKL_R400X | ~1,340 | **0.1001** | 13.25 (p=0.67) | 3.75 |
+
+**Conclusion.** Attention-head pruning does not pay at 10%: uniformly it loses at every kept fraction (heads are far
+less redundant than MLP neurons), and per layer it helps only 8 of 30 layers, by an amount recovery erases. Per-layer
+budgets chosen from per-layer KL cut pre-recovery KL by 2% and recovered KL by up to 3% (8% with 2x steps), but none
+of the four plan models beats uniform 75% MLP pruning on AIME or HMMT; at equal steps they are lower (p~0.07-0.08).
+Fourth independent case of lower KL not carrying over to AIME. 10% submission unchanged (RFT2b). Not pursued further
+(user's decision). Code kept: CS6013_ATTN_* path in tenpct_submission quantizer (off by default),
+scripts/prune/{attn_scan,option_kl,layer_plan}.py.

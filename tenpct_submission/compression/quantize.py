@@ -70,6 +70,23 @@ TRELLIS_SCALE = float(os.environ.get("CS6013_TRELLIS_SCALE", 1.0))
 TRELLIS_SEED = 0x7E11
 RATE_TOL = float(os.environ.get("CS6013_RATE_TOL", 0.03))
 
+# MLP neuron pruning combined with higher-rate trellis on the kept neurons (off by default).
+#   CS6013_PRUNE_PLAN   JSON file {"<layer>": {"keep": <neurons, multiple of 128>, "k": <trellis k, V=2>}}
+#   CS6013_PRUNE_KEEP   uniform kept fraction for layers 2-31 (used when no plan), CS6013_PRUNE_K its trellis k
+#   CS6013_PRUNE_SCORE  "act" (local: E[a_j^2] * ||W_down[:, j]||^2, Wanda-like) or a .pt of per-layer
+#                       neuron scores (scripts/prune/neuron_attrib.py) with key CS6013_PRUNE_SCORE_KEY
+#   Kept neurons: gate/up rows and down columns; down is refit by least squares on the kept activations,
+#   W_d' = W_d H[:, S] H[S, S]^-1, before quantization. Pruned neurons are restored as zeros.
+PRUNE_PLAN_FILE = os.environ.get("CS6013_PRUNE_PLAN", "")
+PRUNE_KEEP = float(os.environ.get("CS6013_PRUNE_KEEP", 1.0))
+PRUNE_K = int(os.environ.get("CS6013_PRUNE_K", 3))
+PRUNE_V = int(os.environ.get("CS6013_PRUNE_V", 2))  # trellis vector length: rate = k/V
+PRUNE_SCORE = os.environ.get("CS6013_PRUNE_SCORE", "act")
+PRUNE_SCORE_KEY = os.environ.get("CS6013_PRUNE_SCORE_KEY", "attr")
+PRUNE_REFIT = os.environ.get("CS6013_PRUNE_REFIT", "1") != "0"
+MLP_ERR_SAMPLES = int(os.environ.get("CS6013_MLPERR_SAMPLES", 4))  # per-layer MLP output error report
+KEEP_SUFFIX = ".__keep"
+
 HADAMARD_BLOCK = 128
 NSAMPLES = int(os.environ.get("CS6013_NSAMPLES", 128))
 SEQLEN = 2048
@@ -578,6 +595,204 @@ def _store(compressed: dict, name: str, res: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
+# MLP neuron pruning
+# ---------------------------------------------------------------------------
+
+
+def _prune_plan(n_layers: int, n_neurons: int) -> dict[int, dict]:
+    if PRUNE_PLAN_FILE:
+        plan = {int(k): v for k, v in json.loads(Path(PRUNE_PLAN_FILE).read_text()).items()}
+    elif PRUNE_KEEP < 1.0:
+        keep = int(round(PRUNE_KEEP * n_neurons / 128)) * 128
+        plan = {li: {"keep": keep, "k": PRUNE_K, "V": PRUNE_V} for li in range(n_layers) if li not in EARLY_LAYERS}
+    else:
+        plan = {}
+    return {li: v for li, v in plan.items() if int(v["keep"]) < n_neurons}
+
+
+# Per-layer trellis rates from the plan file for tensors that are not pruned (KL-knapsack plans,
+# scripts/prune/knapsack_plan.py): {"<layer>": {"keep": n_neurons, "k": k, "V": V} -> all MLP linears of that
+# layer at k/V, and optional "qkv_k"/"qkv_V" -> linear_attn.in_proj_qkv of that layer at qkv_k/qkv_V.
+RATE_OVERRIDE: dict[tuple[int, str], tuple[int, int]] = {}
+
+
+def _rate_overrides(n_neurons: int) -> dict[tuple[int, str], tuple[int, int]]:
+    out = {}
+    if not PRUNE_PLAN_FILE:
+        return out
+    for k, v in json.loads(Path(PRUNE_PLAN_FILE).read_text()).items():
+        li = int(k)
+        if int(v["keep"]) >= n_neurons:
+            for m in ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"):
+                out[(li, m)] = (int(v["k"]), int(v.get("V", 2)))
+        if "qkv_k" in v:
+            out[(li, "linear_attn.in_proj_qkv")] = (int(v["qkv_k"]), int(v.get("qkv_V", 2)))
+    return out
+
+
+_SCORES = None
+
+
+def _neuron_scores(li: int, h_down: torch.Tensor, w_down: torch.Tensor) -> torch.Tensor:
+    global _SCORES
+    if PRUNE_SCORE == "act":
+        return torch.diag(h_down) * w_down.pow(2).sum(0)
+    if _SCORES is None:
+        _SCORES = torch.load(PRUNE_SCORE, map_location="cpu", weights_only=False)[PRUNE_SCORE_KEY]
+    return _SCORES[li].to(h_down.device).float()
+
+
+def _prune_mlp(block: nn.Module, li: int, hessians: dict, counts: dict, keep: int) -> dict:
+    """Choose kept neurons and return pruned (unrotated) weights and Hessians for gate/up/down."""
+    mlp = block.mlp
+    wg, wu, wd = (getattr(mlp, n).weight.detach().float() for n in ("gate_proj", "up_proj", "down_proj"))
+    hd = hessians["mlp.down_proj"] / max(counts["mlp.down_proj"], 1)
+    score = _neuron_scores(li, hd, wd)
+    idx = torch.sort(torch.topk(score, keep).indices).values
+    mask = torch.zeros(wd.shape[1], dtype=torch.bool, device=wd.device)
+    mask[idx] = True
+    hss = hd[idx][:, idx]
+    wd_k = wd[:, idx]
+    if PRUNE_REFIT:
+        damp = 1e-3 * torch.diag(hss).mean().clamp(min=1e-8)
+        a = hss + damp * torch.eye(keep, device=hss.device)
+        wd_k = torch.linalg.solve(a, (wd @ hd[:, idx]).t()).t()
+    print(f"[prune] L{li} keep {keep}/{wd.shape[1]} score={PRUNE_SCORE}:{PRUNE_SCORE_KEY} "
+          f"score-share {float(score[idx].sum() / score.sum().clamp(min=1e-30)):.3f}", flush=True)
+    return {"mask": mask, "idx": idx,
+            "mlp.gate_proj": (wg[idx], None), "mlp.up_proj": (wu[idx], None),
+            "mlp.down_proj": (wd_k, hss * max(counts["mlp.down_proj"], 1))}
+
+
+# ---------------------------------------------------------------------------
+# Attention-head pruning (off by default), the attention analogue of the MLP neuron pruning above.
+#   CS6013_ATTN_KEEP_LIN / CS6013_ATTN_KEEP_FULL  uniform kept fraction of units in layers 2-31
+#   CS6013_ATTN_PLAN   JSON {"<layer>": kept fraction}, overrides the uniform fractions per layer
+#   CS6013_ATTN_UNIT_LIN   "group" (key head j + its value heads 2j, 2j+1) or "vhead"
+#   CS6013_ATTN_UNIT_FULL  "qhead" or "kvgroup" (KV head g + query heads 4g..4g+3)
+#   CS6013_ATTN_SCORE  "act" (head output energy through out_proj/o_proj, tr(W_h H_hh W_h^T)) or the JSON written
+#                      by scripts/prune/attn_scan.py (single-head ablation KL, key "B")
+# A dropped head's rows in the input projections and its columns of out_proj/o_proj are not stored (restored as
+# zeros); out_proj/o_proj are refit by least squares on the kept inputs. Kept tensors get the equal-cost rate:
+# base rate x full size / kept size (trellis tensors: nearest k/V with V in {2, 4}).
+# ---------------------------------------------------------------------------
+ATTN_KEEP_LIN = float(os.environ.get("CS6013_ATTN_KEEP_LIN", 1.0))
+ATTN_KEEP_FULL = float(os.environ.get("CS6013_ATTN_KEEP_FULL", 1.0))
+ATTN_PLAN_FILE = os.environ.get("CS6013_ATTN_PLAN", "")
+ATTN_UNIT_LIN = os.environ.get("CS6013_ATTN_UNIT_LIN", "group")
+ATTN_UNIT_FULL = os.environ.get("CS6013_ATTN_UNIT_FULL", "qhead")
+ATTN_SCORE = os.environ.get("CS6013_ATTN_SCORE", "act")
+_ATTN_B = None
+
+
+def _attn_keep(li: int, is_lin: bool) -> float:
+    if li in EARLY_LAYERS:
+        return 1.0
+    if ATTN_PLAN_FILE:
+        plan = json.loads(Path(ATTN_PLAN_FILE).read_text())
+        if str(li) in plan:
+            return float(plan[str(li)])
+    return ATTN_KEEP_LIN if is_lin else ATTN_KEEP_FULL
+
+
+def _head_scores(li: int, w_o: torch.Tensor, h_o: torch.Tensor, width: int) -> torch.Tensor:
+    """Importance of each head feeding out_proj/o_proj (larger = keep)."""
+    global _ATTN_B
+    if ATTN_SCORE != "act":
+        if _ATTN_B is None:
+            _ATTN_B = json.loads(Path(ATTN_SCORE).read_text())["B"]
+        return torch.tensor(_ATTN_B[str(li)], device=w_o.device, dtype=torch.float32)
+    nh = w_o.shape[1] // width
+    out = torch.empty(nh, device=w_o.device)
+    for h in range(nh):
+        s = slice(h * width, (h + 1) * width)
+        out[h] = (w_o[:, s] @ h_o[s, s] * w_o[:, s]).sum()
+    return out
+
+
+def _attn_prune(block: nn.Module, li: int, hessians: dict, counts: dict) -> dict:
+    """{lname: (pruned W, pruned Hessian or None, axis, keep mask over that axis)} for the attention linears."""
+    is_lin = hasattr(block, "linear_attn")
+    keep = _attn_keep(li, is_lin)
+    if keep >= 1.0:
+        return {}
+    dev = next(block.parameters()).device
+    if is_lin:
+        at = block.linear_attn
+        nk, nv, dk, dv = at.num_k_heads, at.num_v_heads, at.head_k_dim, at.head_v_dim
+        oname, width, rep = "linear_attn.out_proj", dv, nv // nk
+    else:
+        at = block.self_attn
+        cfg = at.config
+        nq, nkv = cfg.num_attention_heads, cfg.num_key_value_heads
+        dq = getattr(cfg, "head_dim", cfg.hidden_size // nq)
+        oname, width, rep = "self_attn.o_proj", dq, nq // nkv
+    w_o = block.get_submodule(oname).weight.detach().float()
+    h_o = hessians[oname] / max(counts[oname], 1)
+    sc = _head_scores(li, w_o, h_o, width)  # per value head / per query head
+    n_units = len(sc)
+    grouped = (ATTN_UNIT_LIN == "group") if is_lin else (ATTN_UNIT_FULL == "kvgroup")
+    if grouped:  # rank groups of `rep` consecutive heads (they share one key / KV head)
+        gs = sc.reshape(-1, rep).sum(1)
+        kg = max(1, round(keep * len(gs)))
+        kept_groups = torch.topk(gs, kg).indices
+        kept_heads = (kept_groups[:, None] * rep + torch.arange(rep, device=dev)[None]).flatten()
+    else:
+        kept_heads = torch.topk(sc, max(1, round(keep * n_units))).indices
+    hk = torch.zeros(n_units, dtype=torch.bool, device=dev)
+    hk[kept_heads] = True
+    gk = hk.reshape(-1, rep).any(1)  # key / KV head kept if any of its heads is kept
+
+    def expand(m, w):
+        return m.repeat_interleave(w)
+
+    out = {}
+
+    def rows(lname, mask):
+        w = block.get_submodule(lname).weight.detach().float()
+        out[lname] = (w[mask], None, 0, mask)
+
+    if is_lin:
+        vmask = expand(hk, dv)
+        rows("linear_attn.in_proj_qkv", torch.cat([expand(gk, dk), expand(gk, dk), vmask]))
+        rows("linear_attn.in_proj_z", vmask)
+        rows("linear_attn.in_proj_a", hk)
+        rows("linear_attn.in_proj_b", hk)
+        omask = vmask
+    else:
+        rows("self_attn.q_proj", expand(hk, 2 * dq))  # per head: query then gate (view(..., head_dim * 2))
+        if not gk.all():
+            rows("self_attn.k_proj", expand(gk, dq))
+            rows("self_attn.v_proj", expand(gk, dq))
+        omask = expand(hk, dq)
+    idx = torch.nonzero(omask).flatten()
+    hss = h_o[idx][:, idx]
+    w_k = w_o[:, idx]
+    if PRUNE_REFIT:
+        damp = 1e-3 * torch.diag(hss).mean().clamp(min=1e-8)
+        w_k = torch.linalg.solve(hss + damp * torch.eye(len(idx), device=dev), (w_o @ h_o[:, idx]).t()).t()
+    out[oname] = (w_k, hss * max(counts[oname], 1), 1, omask)
+    print(f"[aprune] L{li} {'lin' if is_lin else 'full'} keep {int(hk.sum())}/{n_units} heads "
+          f"({int(gk.sum())}/{len(gk)} {'key' if is_lin else 'kv'} heads) score={ATTN_SCORE if ATTN_SCORE == 'act' else 'kl'} "
+          f"share {float(sc[hk].sum() / sc.sum().clamp(min=1e-30)):.3f}", flush=True)
+    return out
+
+
+def _equal_cost(kind: str, base_rate: float, frac: float):
+    """Rate for a pruned tensor keeping `frac` of its weights: ('trellis', k, V) or ('ecsq', rate)."""
+    if base_rate >= 8.0:
+        return ("ecsq", base_rate)
+    r = base_rate / frac
+    if kind in TRELLIS:  # V=4 only for k <= 8 (k10/V4 on L=12 was measured broken: proxy error 0.80)
+        for V in (2, 4):
+            k = r * V
+            if abs(k - round(k)) < 0.13 and (V == 2 or round(k) <= 8):
+                return ("trellis", int(round(k)), V)
+        return ("trellis", max(1, int(round(r * 2))), 2)
+    return ("ecsq", r)
+
+
+# ---------------------------------------------------------------------------
 # Submission interface
 # ---------------------------------------------------------------------------
 
@@ -679,6 +894,12 @@ def compress_checkpoint(model_name: str, checkpoint_path: str, output_path: str)
         torch.cuda.empty_cache()
 
     stats: dict[str, dict] = {}
+    plan = _prune_plan(len(layers), layers[0].mlp.down_proj.in_features)
+    RATE_OVERRIDE.update(_rate_overrides(layers[0].mlp.down_proj.in_features))
+    if RATE_OVERRIDE:
+        print(f"[plan] per-layer rate overrides: {len(RATE_OVERRIDE)} tensors", flush=True)
+    if plan:
+        print(f"[prune] plan: {json.dumps({str(k): v for k, v in sorted(plan.items())})}", flush=True)
     for li in range(len(layers)):
         block = layers[li].to(device)
         linears = _block_linears(block)
@@ -696,23 +917,76 @@ def compress_checkpoint(model_name: str, checkpoint_path: str, output_path: str)
             return hook
 
         handles = [m.register_forward_hook(make_hook(n)) for n, m in linears.items()]
+        mlp_in: list[torch.Tensor] = []
+        handles.append(block.mlp.register_forward_hook(
+            lambda _m, inp, _o: mlp_in.append(inp[0].detach()) if len(mlp_in) < MLP_ERR_SAMPLES else None))
         with torch.no_grad():
             for i in range(NSAMPLES):
                 block(hidden[i:i + 1].to(device), **cached_kwargs)
         for h in handles:
             h.remove()
+        with torch.no_grad():
+            mlp_ref = [block.mlp(x).float() for x in mlp_in]
+        pr = _prune_mlp(block, li, hessians, counts, int(plan[li]["keep"])) if li in plan else None
+        if pr is not None:
+            kp = f"model.language_model.layers.{li}.mlp"
+            compressed[kp + KEEP_SUFFIX] = torch.from_numpy(
+                __import__("numpy").packbits(pr["mask"].cpu().numpy().astype("uint8")))
+        pa = _attn_prune(block, li, hessians, counts)
+        for lname, (_w, _h, _ax, amask) in pa.items():
+            compressed[f"model.language_model.layers.{li}.{lname}.weight{KEEP_SUFFIX}"] = torch.from_numpy(
+                __import__("numpy").packbits(amask.cpu().numpy().astype("uint8")))
 
         for lname, mod in linears.items():
             full = f"model.language_model.layers.{li}.{lname}.weight"
             w = mod.weight.detach().to(torch.float32)
             h = hessians[lname] / max(counts[lname], 1)
+            pruned = pr is not None and lname in pr
+            if pruned:
+                w, hp = pr[lname]
+                if hp is not None:
+                    h = hp / max(counts[lname], 1)
+            apruned = lname in pa
+            if apruned:
+                w, hp, a_axis, amask = pa[lname]
+                if hp is not None:
+                    h = hp / max(counts[lname], 1)
             if USE_ROTATION:
                 w = _rotate(w, full, inverse=False)
                 h = _rotate_hessian(h, full)
             kind = ".".join(full.split(".")[4:-1])
             rot = "both" if USE_ROTATION else "none"
-            if kind in TRELLIS and not (li in EARLY_LAYERS and EARLY_BOOST > 0):
-                k, V = TRELLIS[kind]
+            if pruned:
+                k, V = int(plan[li]["k"]), int(plan[li].get("V", 2))
+                res = quantize_matrix_trellis(w, h, k, V, tag=f"L{li}.{lname}.pruned")
+                _store_trellis(compressed, full, res)
+                meta[full] = {"shape": tuple(w.shape), "trellis": (res["L"], k, V, res["tile"]), "rotate": rot,
+                              "prune": {"key": f"model.language_model.layers.{li}.mlp{KEEP_SUFFIX}",
+                                        "axis": 1 if lname == "mlp.down_proj" else 0,
+                                        "full_shape": tuple(mod.weight.shape)}}
+                stats[full] = {"rate": k / V, "n": w.numel(), "keep": int(plan[li]["keep"])}
+                deq = res["Y"] * res["step"].unsqueeze(1)
+            elif apruned:
+                base = TRELLIS[kind][0] / TRELLIS[kind][1] if kind in TRELLIS else _rate_for(full)
+                opt = _equal_cost(kind, base, w.numel() / mod.weight.numel())
+                pmeta = {"key": full + KEEP_SUFFIX, "axis": a_axis, "full_shape": tuple(mod.weight.shape)}
+                if opt[0] == "trellis":
+                    k, V = opt[1], opt[2]
+                    res = quantize_matrix_trellis(w, h, k, V, tag=f"L{li}.{lname}.apruned")
+                    _store_trellis(compressed, full, res)
+                    meta[full] = {"shape": tuple(w.shape), "trellis": (res["L"], k, V, res["tile"]), "rotate": rot,
+                                  "prune": pmeta}
+                    stats[full] = {"rate": k / V, "n": w.numel(), "keep_frac": w.numel() / mod.weight.numel()}
+                    deq = res["Y"] * res["step"].unsqueeze(1)
+                else:
+                    res = quantize_matrix(w, h, [opt[1]], tag=f"L{li}.{lname}.apruned")
+                    _store(compressed, full, res)
+                    meta[full] = {"shape": tuple(w.shape), "classes": 1, "rotate": rot, "prune": pmeta}
+                    stats[full] = {"rate": opt[1], "H": res["ents"][0], "n": w.numel(),
+                                   "keep_frac": w.numel() / mod.weight.numel()}
+                    deq = _dequant(res["codes"], res["step"], res["luts"], res["rowclass"])
+            elif (kind in TRELLIS or (li, kind) in RATE_OVERRIDE) and not (li in EARLY_LAYERS and EARLY_BOOST > 0):
+                k, V = RATE_OVERRIDE.get((li, kind)) or TRELLIS[kind]
                 res = quantize_matrix_trellis(w, h, k, V, tag=f"L{li}.{lname}")
                 _store_trellis(compressed, full, res)
                 meta[full] = {"shape": tuple(mod.weight.shape), "trellis": (res["L"], k, V, res["tile"]), "rotate": rot}
@@ -727,9 +1001,30 @@ def compress_checkpoint(model_name: str, checkpoint_path: str, output_path: str)
                 deq = _dequant(res["codes"], res["step"], res["luts"], res["rowclass"])
             if USE_ROTATION:
                 deq = _rotate(deq, full, inverse=True)
+            if pruned:
+                fullw = torch.zeros(mod.weight.shape, dtype=torch.float32, device=deq.device)
+                if lname == "mlp.down_proj":
+                    fullw[:, pr["idx"]] = deq
+                else:
+                    fullw[pr["idx"]] = deq
+                deq = fullw
+            if apruned:
+                fullw = torch.zeros(mod.weight.shape, dtype=torch.float32, device=deq.device)
+                if a_axis == 1:
+                    fullw[:, amask] = deq
+                else:
+                    fullw[amask] = deq
+                deq = fullw
             mod.weight.data = deq.to(device=device, dtype=torch.bfloat16)
             del hessians[lname], res, deq
 
+        with torch.no_grad():
+            num = sum(float((block.mlp(x).float() - r).pow(2).sum()) for x, r in zip(mlp_in, mlp_ref))
+            den = sum(float(r.pow(2).sum()) for r in mlp_ref)
+            stats[f"layer{li}.mlp_rel_err"] = num / max(den, 1e-30)
+            print(f"[mlperr] L{li} keep={plan[li]['keep'] if li in plan else 'all'} "
+                  f"k={plan[li]['k'] if li in plan else '-'} V={plan[li].get('V', 2) if li in plan else '-'} rel_err {num / max(den, 1e-30):.5f}", flush=True)
+        del mlp_in, mlp_ref, pr, pa
         with torch.no_grad():
             for i in range(NSAMPLES):
                 out = block(hidden[i:i + 1].to(device), **cached_kwargs)
@@ -790,7 +1085,8 @@ def compress_checkpoint(model_name: str, checkpoint_path: str, output_path: str)
             "code_offset": CODE_OFFSET,
             "rates": {**RATES, "emb_seen": RATE_EMB_SEEN, "emb_unseen": RATE_EMB_UNSEEN,
                       "scale": RATE_SCALE, "early_boost": EARLY_BOOST,
-                      "trellis": TRELLIS, "trellis_L": TRELLIS_L},
+                      "trellis": TRELLIS, "trellis_L": TRELLIS_L,
+                      "prune": {str(k): v for k, v in plan.items()}, "prune_score": PRUNE_SCORE},
             "coder": "range_v1",
             "meta": meta,
             "stats": stats,

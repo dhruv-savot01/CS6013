@@ -86,6 +86,42 @@ def chunk_kl(h_s, h_t, lm_w, mask):
     return ((lp_t.exp() * (lp_t - lp_s)).sum(-1) * mask).sum()
 
 
+def chunk_dkl(h_s, h_t, lm_w, mask, topk=20, eps=1e-8):
+    """Dynamic KL (OnQ, arXiv:2610.29378; loss follows github.com/Boyuannz/onq union_kl.py, Apache-2.0).
+
+    Per candidate: a * p * log(p/q) + (1-a) * q * log(q/p), with a = stop_grad(p / (p + q)), so
+    forward KL dominates where the student underpredicts and reverse KL where it overpredicts.
+    Candidates: teacher top-k, student top-k and one bucket for all other tokens.
+    """
+    z_s = F.linear(h_s, lm_w).float()
+    with torch.no_grad():
+        lp_all = F.log_softmax(F.linear(h_t, _teacher_lm[0]).float(), dim=-1)
+        ids = torch.cat([lp_all.topk(topk, -1).indices, z_s.detach().topk(topk, -1).indices], -1).sort(-1).values
+        valid = torch.ones_like(ids, dtype=torch.bool)
+        valid[:, 1:] = ids[:, 1:] != ids[:, :-1]
+        chosen = torch.zeros_like(lp_all, dtype=torch.bool).scatter_(-1, ids, True)
+        cats = torch.cat([valid, torch.ones_like(valid[:, :1])], -1)
+        lp = torch.cat([lp_all.gather(-1, ids), torch.logsumexp(lp_all.masked_fill(chosen, -torch.inf), -1, keepdim=True)], -1)
+        raw = lp.double().exp().masked_fill(~cats, 0)
+        p = (raw + eps * cats) / (raw.sum(-1, keepdim=True) + eps * cats.sum(-1, keepdim=True))
+        log_p = p.masked_fill(~cats, 1).log().float()
+        p = p.float()
+    lq_all = F.log_softmax(z_s, dim=-1)
+    log_q = torch.cat([lq_all.gather(-1, ids), torch.logsumexp(lq_all.masked_fill(chosen, -torch.inf), -1, keepdim=True)], -1)
+    delta = (log_p - log_q).masked_fill(~cats, 0)
+    a = torch.sigmoid(delta).detach()
+    q = log_q.exp().masked_fill(~cats, 0)
+    return (((a * p * delta - (1 - a) * q * delta)).sum(-1) * mask).sum()
+
+
+def chunk_ce(h_s, lm_w, tgt, mask):
+    """Cross-entropy on the trace tokens themselves (hard labels, for edited traces); no teacher."""
+    return (F.cross_entropy(F.linear(h_s, lm_w).float(), tgt, reduction="none") * mask).sum()
+
+
+LOSSES = {"fkl": chunk_kl, "dkl": chunk_dkl, "ce": chunk_ce}
+
+
 def load_traces(paths, max_len, rng, limit):
     """``paths``: comma-separated trace files, optionally ``file:N`` to take N
     random traces from that file. Mixed and shuffled."""
@@ -147,6 +183,7 @@ def main():
     ap.add_argument("--chunk", type=int, default=1024)
     ap.add_argument("--save-every", type=int, default=25)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--loss", choices=sorted(LOSSES), default="fkl")
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
 
@@ -157,9 +194,11 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     dev = args.device
 
-    teacher = AutoModelForCausalLM.from_pretrained(args.teacher, dtype=torch.bfloat16).to(dev).eval()
-    for p in teacher.parameters():
-        p.requires_grad_(False)
+    teacher = None
+    if args.loss != "ce":
+        teacher = AutoModelForCausalLM.from_pretrained(args.teacher, dtype=torch.bfloat16).to(dev).eval()
+        for p in teacher.parameters():
+            p.requires_grad_(False)
     student = AutoModelForCausalLM.from_pretrained(args.student, dtype=torch.bfloat16).to(dev)
     for p in student.parameters():
         p.requires_grad_(False)
@@ -211,7 +250,8 @@ def main():
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min(1.0, (s + 1) / 10) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * progress(s)))))
     lm_w = student.lm_head.weight
-    _teacher_lm.append(teacher.lm_head.weight)
+    if teacher is not None:
+        _teacher_lm.append(teacher.lm_head.weight)
 
     def save(step, seen):
         st = {"rank": args.rank, "alpha": args.alpha, "step": step, "seen": seen,
@@ -232,15 +272,20 @@ def main():
             ids = ids.to(dev).unsqueeze(0)
             mask = torch.zeros(ids.shape[1] - 1, device=dev)
             mask[p - 1:] = 1.0
-            with torch.no_grad():
-                h_t = teacher.model(input_ids=ids).last_hidden_state[0, :-1]
+            if teacher is not None:
+                with torch.no_grad():
+                    h_t = teacher.model(input_ids=ids).last_hidden_state[0, :-1]
             h_s = student.model(input_ids=ids).last_hidden_state[0, :-1]
+            tgt = ids[0, 1:]
             loss = 0.0
             for c in range(0, h_s.shape[0], args.chunk):
                 sl = slice(c, c + args.chunk)
                 if mask[sl].sum() == 0:
                     continue
-                loss = loss + checkpoint(chunk_kl, h_s[sl], h_t[sl], lm_w, mask[sl], use_reentrant=False)
+                if teacher is None:
+                    loss = loss + checkpoint(chunk_ce, h_s[sl], lm_w, tgt[sl], mask[sl], use_reentrant=False)
+                else:
+                    loss = loss + checkpoint(LOSSES[args.loss], h_s[sl], h_t[sl], lm_w, mask[sl], use_reentrant=False)
             n_tok = float(mask.sum())
             (loss / max(n_tok, 1.0) / args.accum).backward()
             run_loss += float(loss)
@@ -251,7 +296,7 @@ def main():
         step += 1
         if step % 5 == 0 or step == 1:
             el = time.time() - t0
-            print(f"[recover] step {step}/{total} kl/token {run_loss / max(run_tok, 1):.4f} "
+            print(f"[recover] step {step}/{total} {args.loss}/token {run_loss / max(run_tok, 1):.4f} "
                   f"lr {sched.get_last_lr()[0]:.2e} {run_tok / el:.0f} tok/s "
                   f"elapsed {(time.time() - t_start) / 60:.1f} min", flush=True)
             t0, run_loss, run_tok = time.time(), 0.0, 0.0

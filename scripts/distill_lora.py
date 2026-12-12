@@ -81,6 +81,12 @@ def chunk_kl(h_s, h_t, lm_w, mask):
 lm_w_teacher_holder: list[torch.Tensor] = []
 
 
+def chunk_ce(h_s, lm_w, tgt, mask):
+    """Sum of cross-entropy on the given target tokens over masked positions (hard labels, no teacher)."""
+    ls = F.linear(h_s, lm_w).float()
+    return (F.cross_entropy(ls, tgt, reduction="none") * mask).sum()
+
+
 def load_traces(path: str, max_len: int, rng: random.Random):
     traces = torch.load(path)["traces"]
     items = []
@@ -115,6 +121,9 @@ def main() -> None:
     ap.add_argument("--max-steps", type=int, default=0, help="optimizer steps; 0 = from epochs")
     ap.add_argument("--save-every", type=int, default=50)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--loss", choices=("kl", "ce"), default="kl",
+                    help="ce: cross-entropy on the trace tokens themselves (for edited traces); no teacher is loaded")
+    ap.add_argument("--init-state", default="", help="start the adapter from another run's state.pt (weights only)")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -123,13 +132,22 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     dev = "cuda"
 
-    teacher = AutoModelForCausalLM.from_pretrained(args.teacher, dtype=torch.bfloat16).to(dev).eval()
-    for p in teacher.parameters():
-        p.requires_grad_(False)
+    teacher = None
+    if args.loss == "kl":
+        teacher = AutoModelForCausalLM.from_pretrained(args.teacher, dtype=torch.bfloat16).to(dev).eval()
+        for p in teacher.parameters():
+            p.requires_grad_(False)
     student = AutoModelForCausalLM.from_pretrained(args.student, dtype=torch.bfloat16).to(dev)
     for p in student.parameters():
         p.requires_grad_(False)
     loras = attach_lora(student, args.rank, args.alpha)
+    if args.init_state:
+        st0 = torch.load(args.init_state, map_location=dev)
+        assert st0["rank"] == args.rank and st0["alpha"] == args.alpha, "rank/alpha must match the initial state"
+        for k, m in loras.items():
+            m.lora_A.data.copy_(st0["lora"][k]["A"])
+            m.lora_B.data.copy_(st0["lora"][k]["B"])
+        print(f"[distill] adapter initialized from {args.init_state} (step {st0.get('step')})", flush=True)
     params = [p for m in loras.values() for p in (m.lora_A, m.lora_B)]
     n_params = sum(p.numel() for p in params)
     print(f"[distill] {len(loras)} adapted linears, {n_params/1e6:.1f}M adapter params", flush=True)
@@ -160,7 +178,8 @@ def main() -> None:
         print(f"[distill] resumed at step {step}", flush=True)
 
     lm_w_s = student.lm_head.weight
-    lm_w_teacher_holder.append(teacher.lm_head.weight)
+    if teacher is not None:
+        lm_w_teacher_holder.append(teacher.lm_head.weight)
     order = list(range(len(items)))
     rng.shuffle(order)
     t0, run_loss, run_tok = time.time(), 0.0, 0
@@ -174,16 +193,21 @@ def main() -> None:
             ids = ids.to(dev).unsqueeze(0)
             mask = torch.zeros(ids.shape[1] - 1, device=dev)
             mask[p - 1:] = 1.0  # predict response tokens only
-            with torch.no_grad():
-                h_t = teacher.model(input_ids=ids).last_hidden_state[0, :-1]
+            if teacher is not None:
+                with torch.no_grad():
+                    h_t = teacher.model(input_ids=ids).last_hidden_state[0, :-1]
             h_s = student.model(input_ids=ids).last_hidden_state[0, :-1]
+            tgt = ids[0, 1:]
             n_tok = mask.sum()
             loss = 0.0
             for c in range(0, h_s.shape[0], args.chunk):
                 sl = slice(c, c + args.chunk)
                 if mask[sl].sum() == 0:
                     continue
-                loss = loss + checkpoint(chunk_kl, h_s[sl], h_t[sl], lm_w_s, mask[sl], use_reentrant=False)
+                if teacher is None:
+                    loss = loss + checkpoint(chunk_ce, h_s[sl], lm_w_s, tgt[sl], mask[sl], use_reentrant=False)
+                else:
+                    loss = loss + checkpoint(chunk_kl, h_s[sl], h_t[sl], lm_w_s, mask[sl], use_reentrant=False)
             (loss / n_tok / args.accum).backward()
             run_loss += float(loss)
             run_tok += float(n_tok)
@@ -193,7 +217,7 @@ def main() -> None:
         step += 1
         if step % 5 == 0 or step == 1:
             el = time.time() - t0
-            print(f"[distill] step {step}/{total_steps} kl/token {run_loss / max(run_tok, 1):.4f} "
+            print(f"[distill] step {step}/{total_steps} {args.loss}/token {run_loss / max(run_tok, 1):.4f} "
                   f"lr {sched.get_last_lr()[0]:.2e} {run_tok / el:.0f} tok/s", flush=True)
             t0, run_loss, run_tok = time.time(), 0.0, 0
         if step % args.save_every == 0 or step == total_steps:
